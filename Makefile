@@ -1,0 +1,44 @@
+BUILD_DIR ?= ./build/
+PRJ ?= playground
+TARGET ?= npc
+
+verilog:
+	$(call git_commit, "generate verilog")
+	mkdir -p $(BUILD_DIR)
+	mill -i $(PRJ).runMain Elaborate --ysyx-target $(TARGET) --target-dir $(BUILD_DIR)
+
+test:
+	mill -i $(PRJ).test
+
+tb testbench:
+	$(MAKE) -C test run
+
+tb-list testbench-list:
+	$(MAKE) -C test list
+
+tb-clean testbench-clean:
+	$(MAKE) -C test clean
+
+help:
+	mill -i $(PRJ).runMain Elaborate --help
+
+reformat:
+	mill -i __.reformat
+
+checkformat:
+	mill -i __.checkFormat
+
+bsp:
+	mill -i mill.bsp.BSP/install
+
+idea:
+	mill -i mill.idea.GenIdea/idea
+
+clean:
+	-rm -rf $(BUILD_DIR)
+
+.PHONY: verilog test tb testbench tb-list testbench-list tb-clean testbench-clean help reformat checkformat bsp idea clean
+
+include scriptmk/naive.mk
+
+-include ../Makefile
