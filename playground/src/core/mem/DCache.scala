@@ -288,20 +288,28 @@ class DCache(
     }
   }
 
-  private val hitResponseVisible  = hitRespValid && !io.flush && !io.recover.valid && !ownerKilled(hitRespOwner)
-  private val mshrResponseVisible =
+  private val hitResponseVisible   = hitRespValid && !io.flush && !io.recover.valid && !ownerKilled(hitRespOwner)
+  private val mshrResponseVisible  =
     hasResponding && !io.flush && !io.recover.valid && !ownerKilled(respondingWaiter.owner)
-  private val responseBusy        = hitRespValid || hasResponding
+  private val responseBusy         = hitRespValid || hasResponding
+  private val hitResponseFire      = io.resp.fire && hitResponseVisible
+  private val mshrResponseFire     = io.resp.fire && mshrResponseVisible && !hitResponseVisible
+  private val mshrResponseLast     =
+    (mshrResponseIdx(respondingIdx) +& 1.U) === mshrWaiterCount(respondingIdx)
+  private val mshrResponseTurnover = mshrResponseFire && mshrResponseLast &&
+    (!respondingWaiter.write || reqBlockAddr =/= mshrBlockAddr(respondingIdx))
+  private val responseTurnover     = (hitResponseFire && !hasResponding) ||
+    (mshrResponseTurnover && !hitRespValid)
   // A dirty-victim allocation would create a second evicting MSHR; the writeback path only
   // arbitrates one eviction at a time. Hits and merges into pending MSHRs still proceed during
   // an eviction, but a fresh miss allocation waits for the writeback to drain.
-  private val requestCanAllocate  = hasFreeMshr && hasVictim && !hasEvicting
-  private val requestReady        = Mux(hit, true.B, Mux(mshrMatch, matchWaiterSpace, requestCanAllocate))
+  private val requestCanAllocate   = hasFreeMshr && hasVictim && !hasEvicting
+  private val requestReady         = Mux(hit, true.B, Mux(mshrMatch, matchWaiterSpace, requestCanAllocate))
 
   // The victim line is snapshotted into mshrEvictData at allocation and its way stays reserved
   // (reservedWay) for the whole writeback sequence, so hits on other lines and merges into pending
   // MSHRs need not wait for the writeback to drain. Only maintenance and clean-all still block.
-  io.req.ready := !io.flush && !io.recover.valid && !responseBusy &&
+  io.req.ready := !io.flush && !io.recover.valid && (!responseBusy || responseTurnover) &&
     !maintenanceWriteActive && !cleanAllActive && !io.cleanInvalidate.valid && !io.cleanAll.valid && requestReady
 
   private val requestFire     = io.req.fire
@@ -535,7 +543,9 @@ class DCache(
 
   when(io.resp.fire) {
     when(hitResponseVisible) {
-      hitRespValid := false.B
+      when(!(requestFire && hit)) {
+        hitRespValid := false.B
+      }
     }.elsewhen(mshrResponseVisible) {
       when(respondingWaiter.write && !mshrFault(respondingIdx)) {
         val updatedLine = mergeStore(

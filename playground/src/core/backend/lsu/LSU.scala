@@ -90,9 +90,8 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     val forwardUnresolvedStoreStall = Output(Bool())
   })
 
-  private val mIdle :: mLoadReq :: mAmoReadReq :: mAmoReadResp :: mAmoWriteReq :: mAmoWriteResp :: Nil =
-    Enum(6)
-  private val mState                                                                                   = RegInit(mIdle)
+  private val mIdle :: mAmoReadReq :: mAmoReadResp :: mAmoWriteReq :: mAmoWriteResp :: Nil = Enum(5)
+  private val mState                                                                       = RegInit(mIdle)
 
   // S3 dispatch register: filled from a translated replay entry.
   private val tReq   = Reg(new IssuePacket(cfg))
@@ -111,12 +110,11 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val s4Bits  = Reg(new LsuS4Entry(cfg))
   private val s4Valid = RegInit(false.B)
 
-  // S4 memory/atomic state.
-  private val mReq       = Reg(new IssuePacket(cfg))
-  private val mVaddr     = Reg(UInt(cfg.addrWidth.W))
-  private val mPaddr     = Reg(UInt(cfg.addrWidth.W))
-  private val mLoadTxnId = Reg(UInt(DataMemTxn.width.W))
-  private val mAmoOld    = Reg(UInt(cfg.dataWidth.W))
+  // S4 atomic state.
+  private val mReq    = Reg(new IssuePacket(cfg))
+  private val mVaddr  = Reg(UInt(cfg.addrWidth.W))
+  private val mPaddr  = Reg(UInt(cfg.addrWidth.W))
+  private val mAmoOld = Reg(UInt(cfg.dataWidth.W))
 
   private val reservationValid = RegInit(false.B)
   private val reservationAddr  = Reg(UInt(cfg.addrWidth.W))
@@ -367,7 +365,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   // Resource checks shared by eligibility and completion.
   private val s4RecoverKill = io.recover.valid && s4Valid &&
     RobAge.isYounger(s4Bits.packet.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
-  private val s4DeqFire     = s4Valid && mState === mIdle && !s4RecoverKill
+  private val s4DeqFire     = Wire(Bool())
   private val s4EnqReady    = !s4Valid || s4DeqFire || s4RecoverKill
 
   // Shared by replay dispatch and the hit fast path. A request may only enter
@@ -557,19 +555,18 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
 
   private val memKilled = io.recover.valid && mState =/= mIdle &&
     RobAge.isYounger(mReq.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
-  private val memActive = !io.flush && !memKilled && mState =/= mIdle
 
   private val normalLoadReq = Wire(new OwnedDataMemReq(cfg.addrWidth, cfg.dataWidth, cfg.robIdxWidth))
   normalLoadReq                   := 0.U.asTypeOf(new OwnedDataMemReq(cfg.addrWidth, cfg.dataWidth, cfg.robIdxWidth))
-  normalLoadReq.request.addr      := mPaddr
+  normalLoadReq.request.addr      := s4Bits.paddr
   normalLoadReq.request.write     := false.B
-  normalLoadReq.request.size      := mReq.memSize
-  normalLoadReq.request.unsigned  := mReq.memUnsigned
-  normalLoadReq.request.txnId     := mLoadTxnId
-  normalLoadReq.request.cacheable := !MemAddress.isDevice(mPaddr, cfg.addrWidth)
+  normalLoadReq.request.size      := s4Bits.packet.memSize
+  normalLoadReq.request.unsigned  := s4Bits.packet.memUnsigned
+  normalLoadReq.request.txnId     := s4Bits.loadTxnId
+  normalLoadReq.request.cacheable := !MemAddress.isDevice(s4Bits.paddr, cfg.addrWidth)
   normalLoadReq.request.kind      := DataMemKind.normal
   normalLoadReq.owner.squashable  := true.B
-  normalLoadReq.owner.robIdx      := mReq.robIdx
+  normalLoadReq.owner.robIdx      := s4Bits.packet.robIdx
 
   private val amoStoreData =
     Mux(isScOp(mReq), mReq.src2.data, amoWriteData(mAmoOld, mReq.src2.data, mReq.fuOp))
@@ -609,7 +606,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val atomicCandidate      = !io.flush && !memKilled && !atomicBusy &&
     (mState === mAmoReadReq || mState === mAmoWriteReq)
   private val ptwCandidate         = !io.flush && !mmu.io.walkAbort && mmu.io.ptwReq.valid && !ptwBusy
-  private val loadCandidate        = !io.flush && !memKilled && mState === mLoadReq
+  private val loadCandidate        = !io.flush && !s4RecoverKill && s4Valid && isLoadOp(s4Bits.packet)
   private val serializedCandidate  = storeDrain.io.request.valid && !storeDrain.io.request.bits.request.cacheable
   private val normalStoreCandidate = storeDrain.io.request.valid && storeDrain.io.request.bits.request.cacheable
 
@@ -663,6 +660,9 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val rawLoadFire    = rawRequestFire && selectedSource === arbLoad
   private val rawStoreFire   = rawRequestFire && selectedSource === arbStore
 
+  s4DeqFire := s4Valid && !s4RecoverKill &&
+    Mux(isLoadOp(s4Bits.packet), rawLoadFire, mState === mIdle)
+
   when(arbLocked && !selectedValid) {
     arbLocked := false.B
     arbSource := arbNone
@@ -680,9 +680,9 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   }
 
   loadTxns.io.markIssued.valid := rawLoadFire
-  loadTxns.io.markIssued.bits  := mLoadTxnId
-  loadTxns.io.abort.valid      := mState === mLoadReq && (io.flush || memKilled)
-  loadTxns.io.abort.bits       := mLoadTxnId
+  loadTxns.io.markIssued.bits  := s4Bits.loadTxnId
+  loadTxns.io.abort.valid      := s4Valid && isLoadOp(s4Bits.packet) && (io.flush || s4RecoverKill)
+  loadTxns.io.abort.bits       := s4Bits.loadTxnId
 
   outbound.io.flush   := io.flush
   outbound.io.recover := io.recover
@@ -849,20 +849,11 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     mState := mIdle
   }.otherwise {
     when(mState === mIdle) {
-      when(s4DeqFire) {
-        mReq       := s4Bits.packet
-        mVaddr     := s4Bits.vaddr
-        mPaddr     := s4Bits.paddr
-        mLoadTxnId := s4Bits.loadTxnId
-        mState     := Mux(
-          isLoadOp(s4Bits.packet),
-          mLoadReq,
-          Mux(isScOp(s4Bits.packet), mAmoWriteReq, mAmoReadReq)
-        )
-      }
-    }.elsewhen(mState === mLoadReq) {
-      when(rawLoadFire) {
-        mState := mIdle
+      when(s4DeqFire && !isLoadOp(s4Bits.packet)) {
+        mReq   := s4Bits.packet
+        mVaddr := s4Bits.vaddr
+        mPaddr := s4Bits.paddr
+        mState := Mux(isScOp(s4Bits.packet), mAmoWriteReq, mAmoReadReq)
       }
     }.elsewhen(mState === mAmoReadReq) {
       when(rawAtomicFire) {
@@ -935,7 +926,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     assert(loadTxns.io.alloc.bits.forwardMask === 0.U, "device loads must not consume store-queue forwarding")
   }
   when(rawLoadFire && MemAddress.isDevice(normalLoadReq.request.addr, cfg.addrWidth)) {
-    assert(mReq.robIdx === io.robHead, "device loads may externalize only at the ROB head")
+    assert(s4Bits.packet.robIdx === io.robHead, "device loads may externalize only at the ROB head")
     assert(storesDrained && !normalLoadReq.request.cacheable, "device loads must use the drained uncached path")
   }
   when(io.dmemResp.fire && responseIsPtw) {

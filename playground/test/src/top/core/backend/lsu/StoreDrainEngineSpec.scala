@@ -173,6 +173,67 @@ object StoreDrainEngineSpec {
     }
     assert(fatalFaultObserved, "cacheable committed-store response faults must be fatal")
 
+    simulate(new StoreDrainEngine(cfg)) { dut =>
+      reset(dut)
+      dut.io.request.ready.poke(true)
+      dut.io.normal.valid.poke(true)
+      dut.io.normal.bits.sqIdx.poke(0)
+      dut.io.normal.bits.robIdx.poke(0)
+      dut.io.normal.bits.vaddr.poke(0x5000)
+      dut.io.normal.bits.addr.poke(0x5000)
+      dut.io.normal.bits.data.poke(0x11112222)
+      dut.io.normal.bits.mask.poke(0xf)
+      dut.io.normal.bits.size.poke(2)
+      dut.io.normal.ready.expect(true)
+      dut.clock.step()
+
+      dut.io.normal.bits.sqIdx.poke(1)
+      dut.io.normal.bits.robIdx.poke(1)
+      dut.io.normal.bits.vaddr.poke(0x6000)
+      dut.io.normal.bits.addr.poke(0x6000)
+      dut.io.normal.bits.data.poke(0x33334444)
+      dut.io.request.valid.expect(true)
+      dut.io.request.bits.request.txnId.expect(4)
+      dut.io.normal.ready.expect(true)
+      dut.io.reserve.valid.expect(true)
+      dut.io.reserve.bits.sqIdx.expect(1)
+      dut.clock.step()
+
+      dut.io.normal.valid.poke(false)
+      dut.io.request.valid.expect(true)
+      dut.io.request.bits.request.txnId.expect(5)
+      dut.io.request.bits.request.addr.expect(0x6000)
+      dut.io.request.bits.request.wdata.expect(0x33334444)
+      dut.io.request.ready.poke(false)
+      dut.io.normal.valid.poke(true)
+      dut.io.normal.bits.sqIdx.poke(2)
+      dut.io.normal.ready.expect(false)
+      dut.clock.step(2)
+      dut.io.request.bits.request.txnId.expect(5)
+      dut.io.request.bits.request.addr.expect(0x6000)
+      dut.io.request.bits.request.wdata.expect(0x33334444)
+      dut.io.normal.valid.poke(false)
+      dut.io.request.ready.poke(true)
+      dut.clock.step()
+      dut.io.request.valid.expect(false)
+
+      for ((tag, sqIdx) <- Seq(4 -> 0, 5 -> 1)) {
+        dut.io.externalFire.valid.poke(true)
+        dut.io.externalFire.bits.poke(tag)
+        dut.io.issue.valid.expect(true)
+        dut.io.issue.bits.sqIdx.expect(sqIdx)
+        dut.clock.step()
+        dut.io.externalFire.valid.poke(false)
+        dut.io.response.valid.poke(true)
+        dut.io.response.bits.txnId.poke(tag)
+        dut.io.complete.valid.expect(true)
+        dut.io.complete.bits.sqIdx.expect(sqIdx)
+        dut.clock.step()
+        dut.io.response.valid.poke(false)
+      }
+      dut.io.idle.expect(true)
+    }
+
     println("StoreDrainEngineSpec: PASS")
   }
 }

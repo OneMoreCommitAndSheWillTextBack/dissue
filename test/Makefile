@@ -8,7 +8,7 @@ all run:
 	@if [ -z "$(EXT)" ]; then \
 		echo "[Error] EXT is required."; \
 		echo "supported extensions: $(EXTENSIONS)"; \
-		echo "usage: make -C test run EXT=riscv32i [ALL=\"quick-sort asm-add\"]"; \
+		echo "usage: make -C test run EXT=riscv32i [ALL=\"quick-sort asm-add\"] [JOBS=N]"; \
 		exit 1; \
 	fi
 	@if ! echo " $(EXTENSIONS) " | grep -q " $(EXT) "; then \
@@ -38,7 +38,7 @@ list:
 		$(MAKE) --no-print-directory -C "$(EXT)" list; \
 	else \
 		echo "supported extensions: $(EXTENSIONS)"; \
-		echo "usage: make -C test run EXT=riscv32i [ALL=\"quick-sort asm-add\"]"; \
+		echo "usage: make -C test run EXT=riscv32i [ALL=\"quick-sort asm-add\"] [JOBS=N]"; \
 	fi
 
 clean:
@@ -49,5 +49,5 @@ clean:
 	done
 
 help:
-	@echo "usage: make -C test run EXT=<extension> [ALL=\"test-a test-b\"]"
+	@echo "usage: make -C test run EXT=<extension> [ALL=\"test-a test-b\"] [JOBS=N]"
 	@echo "supported extensions: $(EXTENSIONS)"

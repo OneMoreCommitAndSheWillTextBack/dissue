@@ -72,7 +72,7 @@ class StoreDrainEngine(cfg: BackendConfig = BackendConfig()) extends Module {
   ).asUInt
   private val hasFreeSlot    = freeSlotOH.orR
   private val freeSlot       = OHToUInt(PriorityEncoderOH(freeSlotOH))
-  private val canCapture     = !holdValid && hasFreeSlot
+  private val canCapture     = hasFreeSlot && (!holdValid || io.request.fire)
   private val takeSerialized = canCapture && io.serializedCanStart && io.serialized.valid
 
   io.normal.ready := canCapture && !takeSerialized
@@ -119,6 +119,9 @@ class StoreDrainEngine(cfg: BackendConfig = BackendConfig()) extends Module {
   io.serializedFault.valid := responseFire && responseInfo.mmio && io.response.bits.fault
   io.serializedFault.bits  := responseInfo
 
+  when(io.request.fire) {
+    holdValid := false.B
+  }
   when(capture) {
     holdValid              := true.B
     holdSlot               := freeSlot
@@ -126,9 +129,6 @@ class StoreDrainEngine(cfg: BackendConfig = BackendConfig()) extends Module {
     active(freeSlot)       := true.B
     externalized(freeSlot) := false.B
     slotInfo(freeSlot)     := captureInfo
-  }
-  when(io.request.fire) {
-    holdValid := false.B
   }
   for (slot <- 0 until slotCount) {
     when(externalMatchOH(slot)) {

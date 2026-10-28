@@ -31,8 +31,10 @@ endif
 TEST_DIR := $(TEST_EXT_DIR)/tests
 TEST_BUILD_DIR ?= $(TEST_ROOT)/build/$(EXT)
 LOG_DIR := $(TEST_BUILD_DIR)/logs
+STATUS_DIR := $(TEST_BUILD_DIR)/status
 RESULT := $(TEST_BUILD_DIR)/result.txt
 TEST_CONFIG_SIG := $(TEST_BUILD_DIR)/test-config.sig
+JOBS ?= 1
 
 CRT0 := $(TEST_ROOT)/mk/crt0.S
 LINKER_SCRIPT := $(TEST_ROOT)/mk/linker.ld
@@ -81,6 +83,7 @@ DISCOVERED_TESTS := $(sort $(C_TESTS) $(ASM_TESTS))
 SELECTED_TESTS := $(if $(strip $(ALL)),$(strip $(ALL)),$(DISCOVERED_TESTS))
 UNKNOWN_TESTS := $(filter-out $(DISCOVERED_TESTS),$(SELECTED_TESTS))
 TEST_DEPFILES := $(addprefix $(TEST_BUILD_DIR)/,$(addsuffix .d,$(DISCOVERED_TESTS)))
+SELECTED_STATUS := $(addprefix $(STATUS_DIR)/,$(addsuffix .status,$(SELECTED_TESTS)))
 
 TEST_BIN = $(TEST_BUILD_DIR)/$(TEST).bin
 TEST_LOG = $(LOG_DIR)/$(TEST).log
@@ -90,28 +93,31 @@ COLOR_RED := \033[1;31m
 COLOR_GREEN := \033[1;32m
 COLOR_NONE := \033[0m
 
-.PHONY: all run run-one build list clean check-tests ensure-default-sim force-test-config
+.PHONY: all run run-selected run-one build list clean check-tests ensure-default-sim force-test-config
 .PRECIOUS: $(TEST_BUILD_DIR)/%.elf
 
 all: run
 
 run: check-tests $(SIM)
-	@mkdir -p "$(TEST_BUILD_DIR)" "$(LOG_DIR)"
+	@case "$(JOBS)" in \
+		''|*[!0-9]*|0) echo "[Error] JOBS must be a positive integer"; exit 2 ;; \
+	esac
+	@rm -rf "$(STATUS_DIR)"
+	@mkdir -p "$(TEST_BUILD_DIR)" "$(LOG_DIR)" "$(STATUS_DIR)"
 	@: > "$(RESULT)"
 	@printf "extension: %s\n" "$(EXT)"
 	@printf "isa/abi:   %s / %s\n" "$(MARCH)" "$(MABI)"
 	@printf "test list [%s item(s)]: %s\n\n" "$(words $(SELECTED_TESTS))" "$(SELECTED_TESTS)"
+	@$(MAKE) -s --no-print-directory -j"$(JOBS)" run-selected
 	@failed=0; passed=0; total=0; \
 	for test in $(SELECTED_TESTS); do \
 		total=$$((total + 1)); \
-		printf "running %-24s" "$$test"; \
-		if $(MAKE) -s --no-print-directory run-one TEST=$$test >/dev/null 2>&1; then \
+		status=$$(cat "$(STATUS_DIR)/$$test.status"); \
+		if [ "$$status" = "PASS" ]; then \
 			passed=$$((passed + 1)); \
-			printf "$(COLOR_GREEN)PASS$(COLOR_NONE)\n"; \
 			printf "[%-24s] $(COLOR_GREEN)PASS$(COLOR_NONE)\n" "$$test" >> "$(RESULT)"; \
 		else \
 			failed=$$((failed + 1)); \
-			printf "$(COLOR_RED)***FAIL***$(COLOR_NONE) log: %s\n" "$(LOG_DIR)/$$test.log"; \
 			printf "[%-24s] $(COLOR_RED)***FAIL***$(COLOR_NONE)\n" "$$test" >> "$(RESULT)"; \
 		fi; \
 	done; \
@@ -119,6 +125,17 @@ run: check-tests $(SIM)
 	cat "$(RESULT)"; \
 	printf "\nsummary: %d passed, %d failed, %d total\n" "$$passed" "$$failed" "$$total"; \
 	exit $$failed
+
+run-selected: $(SELECTED_STATUS)
+
+$(STATUS_DIR)/%.status:
+	@if $(MAKE) -s --no-print-directory run-one TEST=$* >/dev/null 2>&1; then \
+		printf "PASS\n" > "$@"; \
+		printf "[%s] %-24s $(COLOR_GREEN)PASS$(COLOR_NONE)\n" "$(EXT)" "$*"; \
+	else \
+		printf "FAIL\n" > "$@"; \
+		printf "[%s] %-24s $(COLOR_RED)***FAIL***$(COLOR_NONE) log: %s\n" "$(EXT)" "$*" "$(LOG_DIR)/$*.log"; \
+	fi
 
 run-one:
 	@if [ -z "$(TEST)" ]; then \
