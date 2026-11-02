@@ -227,7 +227,7 @@ impl SimulationSession {
             self.driver
                 .reset(host.as_opaque(), self.config.driver.reset_cycles);
         }
-        self.finish_callback_status(status)
+        self.finish_callback_status(&mut status)
     }
 
     fn execute_once(&mut self) -> SimulationResult<()> {
@@ -243,7 +243,7 @@ impl SimulationSession {
             let mut host = EvalHost::new(&mut self.machine, &mut self.checker, &mut status);
             self.driver.step(host.as_opaque());
         }
-        self.finish_callback_status(status)?;
+        self.finish_callback_status(&mut status)?;
 
         match self.checker.finish_step(&self.machine)? {
             CheckerOutcome::Continue => {}
@@ -254,10 +254,12 @@ impl SimulationSession {
     }
 
     /// Some DPI access operations can cause side effects such as memory access panics.
-    /// This method preserves a unified exit interface by storing error states in the checker,
-    /// which are then consumed when `exec_once` finishes.
-    fn finish_callback_status(&self, status: CallbackStatus) -> SimulationResult<()> {
-        if let Some(error) = status.machine_error {
+    /// This method preserves a unified exit interface by reporting the error recorded
+    /// in `CallbackStatus` and turning it into the session error.
+    /// It takes the recorded error, so the success path passes a pointer instead of
+    /// copying the whole `CallbackStatus` on every `step`.
+    fn finish_callback_status(&self, status: &mut CallbackStatus) -> SimulationResult<()> {
+        if let Some(error) = status.machine_error.take() {
             let pc = self.checker.context().ok().map(|context| context.pc);
             self.machine.report_dpi_access_error(&error, pc);
             return Err(error.into());

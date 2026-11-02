@@ -37,13 +37,12 @@ class RecoverableDmemQueue(
   private val squash     = io.flush || io.recover.valid
   private val headLocked = RegInit(false.B)
 
-  private val revokeHead = squash && count =/= 0.U && discard(entries(0))
+  private val storedValid = count =/= 0.U
+  private val revokeHead  = squash && storedValid && discard(entries(0))
 
   // A retained stalled head stays stable across recovery. A discarded speculative head is explicitly revoked instead;
   // its transaction owner observes the matching cancel below, and no lower-memory state exists before deq.fire.
-  io.deq.valid := count =/= 0.U && (!squash || (headLocked && !revokeHead))
-  io.deq.bits  := entries(0)
-  io.empty     := count === 0.U
+  private val storedDeqValid = storedValid && (!squash || (headLocked && !revokeHead))
   // Do not let global flush influence ready: retirement may need to enqueue an older committed store in the same cycle
   // that produces the flush. Recovery itself already blocks all backend producers.
   io.enq.ready := count < depth.U && !io.recover.valid
@@ -58,9 +57,20 @@ class RecoverableDmemQueue(
         robIdxWidth
       )))
 
+  // Core registers every response before it can influence a new request, so the fall-through path cannot close an AXI
+  // response -> request -> response loop.
+  private val fallthroughValid = !storedValid && io.enq.fire && !discard(io.enq.bits)
+  io.deq.valid := storedDeqValid || fallthroughValid
+  io.deq.bits  := Mux(fallthroughValid, io.enq.bits, entries(0))
+  io.empty     := !storedValid && !fallthroughValid
+
+  private val storedDeqFire   = storedDeqValid && io.deq.ready
+  private val fallthroughFire = fallthroughValid && io.deq.ready
+  private val enqueueStored   = io.enq.fire && !fallthroughFire
+
   private val keep = Wire(Vec(depth, Bool()))
   for (index <- 0 until depth) {
-    val dequeuedHead = if (index == 0) io.deq.fire else false.B
+    val dequeuedHead = if (index == 0) storedDeqFire else false.B
     keep(index)            := index.U < count && !discard(entries(index)) && !dequeuedHead
     io.cancel(index).valid := squash && index.U < count && discard(entries(index))
     io.cancel(index).bits  := entries(index).request.txnId
@@ -80,7 +90,7 @@ class RecoverableDmemQueue(
     squashNext(index) := compacted(index)
   }
   private val retainedCount = PopCount(keep)
-  private val squashEnqueue      = io.enq.fire && !discard(io.enq.bits)
+  private val squashEnqueue      = enqueueStored && !discard(io.enq.bits)
   private val squashEnqueueIndex = Wire(UInt(entryIdxWidth.W))
   squashEnqueueIndex := retainedCount(entryIdxWidth - 1, 0)
   when(squashEnqueue) {
@@ -94,12 +104,12 @@ class RecoverableDmemQueue(
 
   private val normalNext = Wire(Vec(depth, new OwnedDataMemReq(addrWidth, dataWidth, robIdxWidth)))
   for (index <- 0 until depth) {
-    normalNext(index) := Mux(io.deq.fire, afterDequeue(index), entries(index))
+    normalNext(index) := Mux(storedDeqFire, afterDequeue(index), entries(index))
   }
   private val enqueueIndex = Wire(UInt(entryIdxWidth.W))
-  private val enqueuePosition = Mux(io.deq.fire, count - 1.U, count)
+  private val enqueuePosition = Mux(storedDeqFire, count - 1.U, count)
   enqueueIndex := enqueuePosition(entryIdxWidth - 1, 0)
-  when(io.enq.fire) {
+  when(enqueueStored) {
     normalNext(enqueueIndex) := io.enq.bits
   }
 
@@ -108,9 +118,9 @@ class RecoverableDmemQueue(
     count   := retainedCount + squashEnqueue
   }.otherwise {
     entries := normalNext
-    when(io.enq.fire && !io.deq.fire) {
+    when(enqueueStored && !storedDeqFire) {
       count := count + 1.U
-    }.elsewhen(io.deq.fire && !io.enq.fire) {
+    }.elsewhen(storedDeqFire && !enqueueStored) {
       count := count - 1.U
     }
   }

@@ -29,11 +29,11 @@ object LSUDeviceLoadSpec {
     dut.io.in.bits.memSize.poke(MemSize.word)
     dut.io.in.bits.memUnsigned.poke(true)
 
-    for (lane  <- dut.io.storeAlloc.indices) {
+    for (lane <- dut.io.storeAlloc.indices) {
       dut.io.storeAlloc(lane).valid.poke(false)
       dut.io.storeAlloc(lane).robIdx.poke(0)
     }
-    for (lane  <- dut.io.storeCommit.indices) {
+    for (lane <- dut.io.storeCommit.indices) {
       dut.io.storeCommit(lane).valid.poke(false)
       dut.io.storeCommit(lane).sqIdx.poke(0)
       dut.io.storeCommit(lane).robIdx.poke(0)
@@ -128,12 +128,14 @@ object LSUDeviceLoadSpec {
       dut.io.serializedStore.valid.poke(true)
       dut.io.serializedStore.bits.sqIdx.poke(storeSqIdx)
       dut.io.serializedStore.bits.robIdx.poke(0)
+      dut.io.dmemReq.ready.poke(false)
       dut.clock.step(2)
       dut.io.dmemReq.valid.expect(true)
       dut.io.dmemReq.bits.request.write.expect(true)
       dut.io.dmemReq.bits.request.cacheable.expect(false)
       dut.io.dmemReq.bits.owner.squashable.expect(false)
       val storeTxnId = dut.io.dmemReq.bits.request.txnId.peek().litValue.toInt
+      dut.io.dmemReq.ready.poke(true)
       dut.clock.step()
 
       dut.io.dmemResp.valid.poke(true)

@@ -106,7 +106,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val lupReq            = Reg(new TranslationRequest(cfg))
   private val hitFastPath       = WireDefault(false.B)
 
-  // S3 -> S4 queue.
+  // S3 -> S4 skid register; an empty S4 allows ordinary cacheable loads to bypass it.
   private val s4Bits  = Reg(new LsuS4Entry(cfg))
   private val s4Valid = RegInit(false.B)
 
@@ -427,9 +427,10 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val deviceLoadOrderingReady = deviceLoadOrderingReadyFor(tReq.robIdx)
   private val loadNeedsMemory         = translateLoad && (translateDeviceLoad || !storeQueue.io.query.fullForward)
 
-  private val loadCanComplete      = !storeQueue.io.query.unresolved &&
+  private val loadResourcesReady   = !storeQueue.io.query.unresolved &&
     (!loadNeedsMemory ||
-      (loadTxns.io.alloc.ready && s4EnqReady && (!translateDeviceLoad || deviceLoadOrderingReady)))
+      (loadTxns.io.alloc.ready && (!translateDeviceLoad || deviceLoadOrderingReady)))
+  private val loadCanComplete      = loadResourcesReady && (!loadNeedsMemory || s4EnqReady)
   private val translateCanComplete = translateException || translateStore || translateScFail ||
     (!tReq.isAmo && translateLoad && loadCanComplete) ||
     (tReq.isAmo && !translateScFail && s4EnqReady)
@@ -437,6 +438,16 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     (translateLoad && !translateDeviceLoad && storeQueue.io.query.fullForward)
   private val s3CanComplete        = tValid && !translateKilled && !io.flush &&
     translateCanComplete && (!directWritebackType || !frontendWriteback.valid)
+  private val s3DirectCanComplete  = tValid && !translateKilled && !io.flush &&
+    (translateException || translateStore || translateScFail ||
+      (translateLoad && !translateDeviceLoad && storeQueue.io.query.fullForward &&
+        !storeQueue.io.query.unresolved)) && !frontendWriteback.valid
+
+  // Bypass eligibility must not depend on S4 dequeue readiness: that readiness includes the bypass handshake itself.
+  private val s3LoadHandoffValid  = tValid && !translateKilled && !io.flush &&
+    translateLoad && !translateException && loadNeedsMemory && loadResourcesReady
+  private val bypassLoadCandidate = s3LoadHandoffValid && !translateDeviceLoad &&
+    !s4Valid && mState === mIdle && !io.recover.valid && !serializedPending
 
   private val s4Enq = Wire(Valid(new LsuS4Entry(cfg)))
   s4Enq                := 0.U.asTypeOf(Valid(new LsuS4Entry(cfg)))
@@ -510,7 +521,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   pipeWakeup    := 0.U.asTypeOf(new IssueWakeup(cfg))
   storeUpdate   := 0.U.asTypeOf(Valid(new StoreQueueUpdate(cfg)))
 
-  when(s3CanComplete) {
+  when(s3DirectCanComplete) {
     when(translateException) {
       pipeWriteback.valid          := true.B
       pipeWriteback.bits.robIdx    := tReq.robIdx
@@ -556,17 +567,18 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val memKilled = io.recover.valid && mState =/= mIdle &&
     RobAge.isYounger(mReq.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
 
+  private val selectedLoad  = Mux(s4Valid, s4Bits, s4Enq.bits)
   private val normalLoadReq = Wire(new OwnedDataMemReq(cfg.addrWidth, cfg.dataWidth, cfg.robIdxWidth))
   normalLoadReq                   := 0.U.asTypeOf(new OwnedDataMemReq(cfg.addrWidth, cfg.dataWidth, cfg.robIdxWidth))
-  normalLoadReq.request.addr      := s4Bits.paddr
+  normalLoadReq.request.addr      := selectedLoad.paddr
   normalLoadReq.request.write     := false.B
-  normalLoadReq.request.size      := s4Bits.packet.memSize
-  normalLoadReq.request.unsigned  := s4Bits.packet.memUnsigned
-  normalLoadReq.request.txnId     := s4Bits.loadTxnId
-  normalLoadReq.request.cacheable := !MemAddress.isDevice(s4Bits.paddr, cfg.addrWidth)
+  normalLoadReq.request.size      := selectedLoad.packet.memSize
+  normalLoadReq.request.unsigned  := selectedLoad.packet.memUnsigned
+  normalLoadReq.request.txnId     := selectedLoad.loadTxnId
+  normalLoadReq.request.cacheable := !MemAddress.isDevice(selectedLoad.paddr, cfg.addrWidth)
   normalLoadReq.request.kind      := DataMemKind.normal
   normalLoadReq.owner.squashable  := true.B
-  normalLoadReq.owner.robIdx      := s4Bits.packet.robIdx
+  normalLoadReq.owner.robIdx      := selectedLoad.packet.robIdx
 
   private val amoStoreData =
     Mux(isScOp(mReq), mReq.src2.data, amoWriteData(mAmoOld, mReq.src2.data, mReq.fuOp))
@@ -603,12 +615,13 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   pteOwnedReq.owner.squashable := true.B
   pteOwnedReq.owner.robIdx     := mmu.io.ptwRobIdx
 
-  private val atomicCandidate      = !io.flush && !memKilled && !atomicBusy &&
+  private val atomicCandidate         = !io.flush && !memKilled && !atomicBusy &&
     (mState === mAmoReadReq || mState === mAmoWriteReq)
-  private val ptwCandidate         = !io.flush && !mmu.io.walkAbort && mmu.io.ptwReq.valid && !ptwBusy
-  private val loadCandidate        = !io.flush && !s4RecoverKill && s4Valid && isLoadOp(s4Bits.packet)
-  private val serializedCandidate  = storeDrain.io.request.valid && !storeDrain.io.request.bits.request.cacheable
-  private val normalStoreCandidate = storeDrain.io.request.valid && storeDrain.io.request.bits.request.cacheable
+  private val ptwCandidate            = !io.flush && !mmu.io.walkAbort && mmu.io.ptwReq.valid && !ptwBusy
+  private val registeredLoadCandidate = !io.flush && !s4RecoverKill && s4Valid && isLoadOp(s4Bits.packet)
+  private val loadCandidate           = registeredLoadCandidate || bypassLoadCandidate
+  private val serializedCandidate     = storeDrain.io.request.valid && !storeDrain.io.request.bits.request.cacheable
+  private val normalStoreCandidate    = storeDrain.io.request.valid && storeDrain.io.request.bits.request.cacheable
 
   private val arbNone :: arbAtomic :: arbPtw :: arbSerialized :: arbLoad :: arbStore :: Nil = Enum(6)
   private val preferStore                                                                   = RegInit(false.B)
@@ -659,6 +672,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val rawPtwFire     = rawRequestFire && selectedSource === arbPtw
   private val rawLoadFire    = rawRequestFire && selectedSource === arbLoad
   private val rawStoreFire   = rawRequestFire && selectedSource === arbStore
+  private val bypassLoadFire = rawLoadFire && !s4Valid
 
   s4DeqFire := s4Valid && !s4RecoverKill &&
     Mux(isLoadOp(s4Bits.packet), rawLoadFire, mState === mIdle)
@@ -680,7 +694,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   }
 
   loadTxns.io.markIssued.valid := rawLoadFire
-  loadTxns.io.markIssued.bits  := s4Bits.loadTxnId
+  loadTxns.io.markIssued.bits  := selectedLoad.loadTxnId
   loadTxns.io.abort.valid      := s4Valid && isLoadOp(s4Bits.packet) && (io.flush || s4RecoverKill)
   loadTxns.io.abort.bits       := s4Bits.loadTxnId
 
@@ -837,7 +851,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     when(s4DeqFire) {
       s4Valid := false.B
     }
-    when(s4Enq.valid && s4EnqReady) {
+    when(s4Enq.valid && s4EnqReady && !bypassLoadFire) {
       s4Bits  := s4Enq.bits
       s4Valid := true.B
     }
@@ -915,9 +929,9 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     assert(loadTxns.io.empty && storesDrained, "atomic operations require drained older memory state")
   }
   when(s4Enq.valid) {
-    assert(!translateException, "translated exceptions must not enter S4")
+    assert(!translateException, "translated exceptions must not enter the memory request path")
     when(translateLoad) {
-      assert(loadTxns.io.alloc.fire, "an S4 load must own a newly allocated load transaction")
+      assert(loadTxns.io.alloc.fire, "an S3 load handoff must own a newly allocated load transaction")
     }
   }
   when(loadTxns.io.alloc.fire && translateDeviceLoad) {
@@ -926,7 +940,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     assert(loadTxns.io.alloc.bits.forwardMask === 0.U, "device loads must not consume store-queue forwarding")
   }
   when(rawLoadFire && MemAddress.isDevice(normalLoadReq.request.addr, cfg.addrWidth)) {
-    assert(s4Bits.packet.robIdx === io.robHead, "device loads may externalize only at the ROB head")
+    assert(selectedLoad.packet.robIdx === io.robHead, "device loads may externalize only at the ROB head")
     assert(storesDrained && !normalLoadReq.request.cacheable, "device loads must use the drained uncached path")
   }
   when(io.dmemResp.fire && responseIsPtw) {

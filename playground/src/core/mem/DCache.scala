@@ -162,7 +162,8 @@ class DCache(
   private val cleanAllDone         = RegInit(false.B)
 
   private def waiterLive(entry: Int, waiter: Int): Bool =
-    mshrValid(entry) && waiter.U < mshrWaiterCount(entry) && mshrWaiters(entry)(waiter).valid
+    mshrValid(entry) && waiter.U < mshrWaiterCount(entry) && mshrWaiters(entry)(waiter).valid &&
+      (mshrState(entry) =/= mshrResponding || waiter.U >= mshrResponseIdx(entry))
 
   private val retainedWaiterCount = Wire(Vec(cfg.mshrEntries, UInt(waiterCountWidth.W)))
   private val retainedWaiters     = Wire(Vec(cfg.mshrEntries, Vec(cfg.waitersPerMshr, new DCacheWaiter(cfg, robIdxWidth))))
@@ -405,28 +406,16 @@ class DCache(
     mshrWriteBeat(evictWriteIdx)
   )
   private val writeResponseReady       = maintenanceWriteAwaitResp || hasEvictAwait
-  private val responseWriteBeat        = Mux(
-    maintenanceWriteAwaitResp,
-    maintenanceWriteBeat,
-    mshrWriteBeat(evictAwaitIdx)
-  )
-  private val writebackTurnover        = io.axiWriteResp.valid && writeResponseReady && responseWriteBeat =/= lastBeat &&
-    !io.flush && !io.recover.valid
-  private val requestWriteBeat         = Mux(writebackTurnover, responseWriteBeat + 1.U, writebackBeat)
 
-  // Write back one line beat per AXI transaction. This is valid AXI for every
-  // target, and it keeps the cache independent of a target's burst-write
-  // buffering policy. `writebackBeat` only advances after the corresponding B
-  // response, so the selected line remains recoverable until it is durable.
-  io.axiWriteReq.valid      := writebackActive && (!writebackAwaitResp || writebackTurnover) && !io.flush && !io.recover.valid
-  io.axiWriteReq.bits.addr  := writebackAddr + (requestWriteBeat << byteBeatShift)
+  io.axiWriteReq.valid      := writebackActive && !writebackAwaitResp && !io.flush && !io.recover.valid
+  io.axiWriteReq.bits.addr  := writebackAddr + (writebackBeat << byteBeatShift)
   io.axiWriteReq.bits.id    := 2.U(memCfg.axiIdWidth.W)
-  io.axiWriteReq.bits.len   := 0.U
+  io.axiWriteReq.bits.len   := (beats - 1).U
   io.axiWriteReq.bits.size  := byteBeatShift.U
   io.axiWriteReq.bits.burst := AxiBurst.incr
-  io.axiWriteReq.bits.data  := lineBeatAt(writebackLine, requestWriteBeat)
+  io.axiWriteReq.bits.data  := lineBeatAt(writebackLine, writebackBeat)
   io.axiWriteReq.bits.strb  := fullWriteMask
-  io.axiWriteReq.bits.last  := true.B
+  io.axiWriteReq.bits.last  := writebackBeat === lastBeat
   io.axiWriteResp.ready     := writeResponseReady
 
   private val refillFault    = mshrFault(receivingIdx) || io.axiReadResp.bits.resp =/= AxiResp.okay
@@ -572,24 +561,28 @@ class DCache(
 
   when(io.axiWriteReq.fire) {
     when(writebackFromMaintenance) {
-      maintenanceWriteAwaitResp := true.B
+      when(maintenanceWriteBeat === lastBeat) {
+        maintenanceWriteAwaitResp := true.B
+      }.otherwise {
+        maintenanceWriteBeat := maintenanceWriteBeat + 1.U
+      }
     }.elsewhen(writebackFromEviction) {
-      mshrWriteAwaitResp(evictWriteIdx)   := true.B
       mshrWritebackStarted(evictWriteIdx) := true.B
+      when(mshrWriteBeat(evictWriteIdx) === lastBeat) {
+        mshrWriteAwaitResp(evictWriteIdx) := true.B
+      }.otherwise {
+        mshrWriteBeat(evictWriteIdx) := mshrWriteBeat(evictWriteIdx) + 1.U
+      }
     }
   }
 
   when(io.axiWriteResp.fire) {
     when(maintenanceWriteAwaitResp) {
-      maintenanceWriteAwaitResp := io.axiWriteReq.fire && writebackTurnover
-      when(maintenanceWriteBeat === lastBeat) {
-        maintenanceWriteActive := false.B
-        maintenanceWriteBeat   := 0.U
-      }.otherwise {
-        maintenanceWriteBeat := maintenanceWriteBeat + 1.U
-      }
+      maintenanceWriteAwaitResp := false.B
+      maintenanceWriteActive    := false.B
+      maintenanceWriteBeat      := 0.U
     }.elsewhen(hasEvictAwait) {
-      mshrWriteAwaitResp(evictAwaitIdx) := io.axiWriteReq.fire && writebackTurnover
+      mshrWriteAwaitResp(evictAwaitIdx) := false.B
       when(io.axiWriteResp.bits.resp =/= AxiResp.okay) {
         mshrFault(evictAwaitIdx) := true.B
       }
@@ -607,8 +600,6 @@ class DCache(
           mshrBeatIndex(evictAwaitIdx) := 0.U
           mshrWriteBeat(evictAwaitIdx) := 0.U
         }
-      }.otherwise {
-        mshrWriteBeat(evictAwaitIdx) := mshrWriteBeat(evictAwaitIdx) + 1.U
       }
     }
   }
@@ -670,6 +661,7 @@ class DCache(
         mshrWaiters(entry)(waiter) := retainedWaiters(entry)(waiter)
       }
       mshrWaiterCount(entry) := retainedWaiterCount(entry)
+      // Already responded waiters are excluded from the compacted list, so survivors restart at response index zero.
       mshrResponseIdx(entry) := 0.U
 
       val noRetainedWaiters        = retainedWaiterCount(entry) === 0.U

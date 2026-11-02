@@ -87,7 +87,9 @@ object DCacheEvictionTurnoverSpec {
 
       dut.io.axiWriteReq.valid.expect(true)
       dut.io.axiWriteReq.bits.addr.expect(0x1000)
+      dut.io.axiWriteReq.bits.len.expect(0)
       dut.io.axiWriteReq.bits.data.expect(0x11112222L)
+      dut.io.axiWriteReq.bits.last.expect(true)
       dut.clock.step()
 
       // The final B response hands the same MSHR directly to the refill read channel.

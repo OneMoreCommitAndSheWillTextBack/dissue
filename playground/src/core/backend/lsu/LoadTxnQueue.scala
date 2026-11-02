@@ -103,12 +103,13 @@ class LoadTxnQueue(cfg: BackendConfig = BackendConfig()) extends Module {
       (killedNow(entry) && !issued(entry))
   }
 
-  private val freeEntryOH  = VecInit(active.map(!_)).asUInt
+  private val freeEntryOH  = VecInit((0 until entryCount).map(entry => !active(entry) || release(entry))).asUInt
   private val hasFreeEntry = freeEntryOH.orR
   private val freeEntryIdx = OHToUInt(PriorityEncoderOH(freeEntryOH))
 
-  io.alloc.ready   := hasFreeEntry && !io.flush && !io.recover.valid
-  io.allocTxnId    := DataMemTxn.loadTag(freeEntryIdx)
+  io.alloc.ready := hasFreeEntry && !io.flush && !io.recover.valid
+  io.allocTxnId  := DataMemTxn.loadTag(freeEntryIdx)
+  private val allocAndIssue = io.alloc.fire && io.markIssued.valid && io.markIssued.bits === io.allocTxnId
   io.responseMatch := responseValid
   io.occupancy     := PopCount(active)
   io.empty         := !active.asUInt.orR
@@ -170,7 +171,7 @@ class LoadTxnQueue(cfg: BackendConfig = BackendConfig()) extends Module {
     when(io.alloc.fire && freeEntryIdx === entry.U) {
       active(entry)      := true.B
       killed(entry)      := false.B
-      issued(entry)      := false.B
+      issued(entry)      := allocAndIssue
       robIdx(entry)      := io.alloc.bits.robIdx
       vaddr(entry)       := io.alloc.bits.vaddr
       paddr(entry)       := io.alloc.bits.paddr
@@ -182,8 +183,12 @@ class LoadTxnQueue(cfg: BackendConfig = BackendConfig()) extends Module {
   }
 
   when(io.markIssued.valid) {
-    val hits = VecInit((0 until entryCount).map(entry => active(entry) && io.markIssued.bits === tag(entry)))
-    assert(PopCount(hits) === 1.U, "issued load request must reference one reserved transaction tag")
+    val hits =
+      VecInit((0 until entryCount).map(entry => active(entry) && !release(entry) && io.markIssued.bits === tag(entry)))
+    assert(
+      PopCount(hits) + allocAndIssue.asUInt === 1.U,
+      "issued load request must reference one reserved or newly allocated transaction tag"
+    )
   }
   when(io.abort.valid) {
     assert(PopCount(abortHit) === 1.U, "unissued load abort must reference one reserved transaction tag")

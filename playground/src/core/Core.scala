@@ -1,7 +1,7 @@
 package top.core
 
 import chisel3._
-import chisel3.util.Valid
+import chisel3.util.{Queue, Valid}
 import top.core.backend.Backend
 import top.core.backend.csr.CsrInterruptPending
 import top.bus.axi.AxiPort
@@ -208,9 +208,10 @@ class Core(
   }
   backend.io.dmemCancel := dmemCancel
 
-  backend.io.dmemResp.valid := mem.io.dmemResp.valid
-  backend.io.dmemResp.bits  := mem.io.dmemResp.bits
-  mem.io.dmemResp.ready     := backend.io.dmemResp.ready
+  // A registered response boundary prevents memory responses from combinationally producing a new LSU request through
+  // translation, recovery, or drain control. The two-entry FIFO preserves throughput without a fall-through path.
+  private val bufferedDmemResp = Queue(mem.io.dmemResp, entries = 2, pipe = false, flow = false)
+  backend.io.dmemResp <> bufferedDmemResp
 
   mem.io.ptwReq.valid      := frontend.io.ptwReq.valid
   mem.io.ptwReq.bits       := frontend.io.ptwReq.bits

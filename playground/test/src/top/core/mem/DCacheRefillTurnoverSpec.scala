@@ -15,7 +15,13 @@ object DCacheRefillTurnoverSpec {
 
   def main(args: Array[String]): Unit = {
     simulate(new DCache(cacheCfg, memCfg, robEntries = 8)) { dut =>
-      def driveRequest(valid: Boolean, addr: BigInt = 0, txnId: Int = 0): Unit = {
+      def driveRequest(
+        valid:      Boolean,
+        addr:       BigInt = 0,
+        txnId:      Int = 0,
+        squashable: Boolean = false,
+        robIdx:     Int = 0
+      ): Unit = {
         dut.io.req.valid.poke(valid)
         dut.io.req.bits.request.addr.poke(addr)
         dut.io.req.bits.request.write.poke(false)
@@ -26,8 +32,8 @@ object DCacheRefillTurnoverSpec {
         dut.io.req.bits.request.txnId.poke(txnId)
         dut.io.req.bits.request.cacheable.poke(true)
         dut.io.req.bits.request.kind.poke(0)
-        dut.io.req.bits.owner.squashable.poke(false)
-        dut.io.req.bits.owner.robIdx.poke(0)
+        dut.io.req.bits.owner.squashable.poke(squashable)
+        dut.io.req.bits.owner.robIdx.poke(robIdx)
       }
 
       def driveReadBeat(valid: Boolean, data: BigInt = 0, last: Boolean = false): Unit = {
@@ -96,6 +102,39 @@ object DCacheRefillTurnoverSpec {
       dut.io.resp.bits.txnId.expect(1)
       dut.io.resp.bits.data.expect(0x55556666L)
       dut.clock.step()
+
+      // Once waiter 0 has responded, recovery must neither cancel nor replay it. Only waiter 1 remains live.
+      driveRequest(valid = true, addr = 0x3000, txnId = 0, squashable = true, robIdx = 6)
+      dut.io.req.ready.expect(true)
+      dut.clock.step()
+      driveRequest(valid = true, addr = 0x3004, txnId = 1, squashable = true, robIdx = 2)
+      dut.io.req.ready.expect(true)
+      dut.clock.step()
+      driveRequest(valid = false)
+
+      driveReadBeat(valid = true, data = 0x11112222L, last = false)
+      dut.clock.step()
+      driveReadBeat(valid = true, data = 0x33334444L, last = true)
+      dut.clock.step()
+      driveReadBeat(valid = false)
+
+      dut.io.resp.valid.expect(true)
+      dut.io.resp.bits.txnId.expect(0)
+      dut.io.resp.bits.data.expect(0x11112222L)
+      dut.clock.step()
+      dut.io.recover.valid.poke(true)
+      dut.io.recover.robIdx.poke(4)
+      dut.io.resp.valid.expect(false)
+      for (cancel <- dut.io.cancel) {
+        cancel.valid.expect(false)
+      }
+      dut.clock.step()
+      dut.io.recover.valid.poke(false)
+      dut.io.resp.valid.expect(true)
+      dut.io.resp.bits.txnId.expect(1)
+      dut.io.resp.bits.data.expect(0x33334444L)
+      dut.clock.step()
+      dut.io.resp.valid.expect(false)
     }
 
     println("DCacheRefillTurnoverSpec: PASS")

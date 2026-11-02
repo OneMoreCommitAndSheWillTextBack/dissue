@@ -100,6 +100,30 @@ object LoadTxnQueueSpec {
       dut.io.complete.valid.poke(false)
       dut.io.occupancy.expect(0)
 
+      // A bypassed load allocates and marks its tag issued in the same cycle.
+      val directTag = dut.io.allocTxnId.peek().litValue.toInt
+      assert(directTag == 0)
+      dut.io.alloc.valid.poke(true)
+      dut.io.alloc.bits.robIdx.poke(2)
+      dut.io.alloc.bits.vaddr.poke(0x1800)
+      dut.io.alloc.bits.paddr.poke(0x1800)
+      dut.io.markIssued.valid.poke(true)
+      dut.io.markIssued.bits.poke(directTag)
+      dut.io.alloc.ready.expect(true)
+      dut.clock.step()
+      dut.io.alloc.valid.poke(false)
+      dut.io.markIssued.valid.poke(false)
+      dut.io.recover.valid.poke(true)
+      dut.io.recover.robIdx.poke(1)
+      dut.clock.step()
+      dut.io.recover.valid.poke(false)
+      dut.io.occupancy.expect(1)
+      dut.io.cancel(0).valid.poke(true)
+      dut.io.cancel(0).bits.poke(directTag)
+      dut.clock.step()
+      dut.io.cancel(0).valid.poke(false)
+      dut.io.occupancy.expect(0)
+
       // A killed issued tag remains occupied until its stale response arrives.
       val killedTag = allocate(robIdx = 3, vaddr = 0x3000, paddr = 0x4000)
       assert(killedTag == 0)
@@ -169,6 +193,58 @@ object LoadTxnQueueSpec {
       dut.io.complete.ready.expect(true)
       dut.io.writeback.valid.expect(true)
       dut.io.writeback.bits.result.expect(0x76543210)
+      dut.clock.step()
+      dut.io.complete.valid.poke(false)
+      dut.io.occupancy.expect(0)
+
+      // A full queue can recycle a responding tag for a new allocation and issue on the same edge.
+      val recycledTag = allocate(
+        robIdx = 0,
+        vaddr = 0xc000,
+        paddr = 0xd000,
+        forwardMask = 0x2,
+        forwardData = 0x0000bb00
+      )
+      val otherTag    = allocate(robIdx = 1, vaddr = 0xc004, paddr = 0xd004)
+      assert(recycledTag == 0 && otherTag == 1)
+      markIssued(recycledTag)
+      markIssued(otherTag)
+
+      dut.io.complete.valid.poke(true)
+      dut.io.complete.bits.txnId.poke(recycledTag)
+      dut.io.complete.bits.data.poke(0x55667788)
+      dut.io.alloc.valid.poke(true)
+      dut.io.alloc.bits.robIdx.poke(2)
+      dut.io.alloc.bits.vaddr.poke(0xe000)
+      dut.io.alloc.bits.paddr.poke(0xf000)
+      dut.io.alloc.bits.size.poke(2)
+      dut.io.alloc.bits.unsigned.poke(true)
+      dut.io.alloc.bits.forwardMask.poke(0)
+      dut.io.alloc.bits.forwardData.poke(0)
+      dut.io.markIssued.valid.poke(true)
+      dut.io.markIssued.bits.poke(recycledTag)
+      dut.io.allocTxnId.expect(recycledTag)
+      dut.io.alloc.ready.expect(true)
+      dut.io.complete.ready.expect(true)
+      dut.io.writeback.valid.expect(true)
+      dut.io.writeback.bits.robIdx.expect(0)
+      dut.io.writeback.bits.result.expect(0x5566bb88)
+      dut.clock.step()
+
+      dut.io.alloc.valid.poke(false)
+      dut.io.markIssued.valid.poke(false)
+      dut.io.occupancy.expect(2)
+      dut.io.complete.bits.data.poke(0x12345678)
+      dut.io.writeback.valid.expect(true)
+      dut.io.writeback.bits.robIdx.expect(2)
+      dut.io.writeback.bits.result.expect(0x12345678)
+      dut.clock.step()
+
+      dut.io.complete.bits.txnId.poke(otherTag)
+      dut.io.complete.bits.data.poke(0x23456789)
+      dut.io.writeback.valid.expect(true)
+      dut.io.writeback.bits.robIdx.expect(1)
+      dut.io.writeback.bits.result.expect(0x23456789)
       dut.clock.step()
       dut.io.complete.valid.poke(false)
       dut.io.occupancy.expect(0)

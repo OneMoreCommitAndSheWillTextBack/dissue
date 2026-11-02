@@ -150,6 +150,35 @@ object LSULoadTurnoverSpec {
       dut.io.dmemReq.valid.expect(false)
     }
 
+    simulate(new LSU(cfg.copy(dmemQueueEntries = 1))) { dut =>
+      reset(dut)
+      dut.io.dmemReq.ready.poke(false)
+      issueLoad(dut, robIdx = 5, addr = 0x3800)
+      dut.clock.step(3)
+      expectLoad(dut, addr = 0x3800, txnId = 0)
+      dut.io.loadTxnOccupancy.expect(1)
+      dut.clock.step(2)
+      expectLoad(dut, addr = 0x3800, txnId = 0)
+      dut.io.recover.valid.poke(true)
+      dut.io.recover.robIdx.poke(0)
+      dut.clock.step()
+      dut.io.recover.valid.poke(false)
+      dut.io.loadTxnOccupancy.expect(0)
+      dut.io.dmemReq.valid.expect(false)
+
+      issueLoad(dut, robIdx = 1, addr = 0x4000)
+      issueLoad(dut, robIdx = 2, addr = 0x4004)
+      waitUntil(dut)(dut.io.dmemReq.valid.peek().litToBoolean)
+      expectLoad(dut, addr = 0x4000, txnId = 0)
+      dut.clock.step(4)
+      expectLoad(dut, addr = 0x4000, txnId = 0)
+      dut.io.loadTxnOccupancy.expect(2)
+      dut.io.dmemReq.ready.poke(true)
+      dut.clock.step()
+      waitUntil(dut)(dut.io.dmemReq.valid.peek().litToBoolean)
+      expectLoad(dut, addr = 0x4004, txnId = 1)
+    }
+
     println("LSULoadTurnoverSpec: PASS")
   }
 }

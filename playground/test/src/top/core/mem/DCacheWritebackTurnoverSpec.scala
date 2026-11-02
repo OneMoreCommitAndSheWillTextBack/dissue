@@ -88,19 +88,29 @@ object DCacheWritebackTurnoverSpec {
 
       dut.io.axiWriteReq.valid.expect(true)
       dut.io.axiWriteReq.bits.addr.expect(0x1000)
+      dut.io.axiWriteReq.bits.len.expect(1)
       dut.io.axiWriteReq.bits.data.expect(0xdeadbeefL)
+      dut.io.axiWriteReq.bits.last.expect(false)
       dut.clock.step()
 
-      // The B response for beat 0 submits beat 1 without returning to an idle writeback cycle.
-      dut.io.axiWriteResp.valid.poke(true)
-      dut.io.axiWriteResp.ready.expect(true)
+      // The second beat remains stable under backpressure and needs no intermediate B response.
+      dut.io.axiWriteReq.ready.poke(false)
       dut.io.axiWriteReq.valid.expect(true)
       dut.io.axiWriteReq.bits.addr.expect(0x1004)
+      dut.io.axiWriteReq.bits.len.expect(1)
       dut.io.axiWriteReq.bits.data.expect(0x33334444L)
+      dut.io.axiWriteReq.bits.last.expect(true)
+      dut.clock.step()
+      dut.io.axiWriteReq.valid.expect(true)
+      dut.io.axiWriteReq.bits.data.expect(0x33334444L)
+      dut.io.axiWriteReq.bits.last.expect(true)
+      dut.io.axiWriteReq.ready.poke(true)
       dut.clock.step()
 
-      // The final response ends maintenance and does not create another request.
+      // One final B response ends the whole burst.
       dut.io.axiWriteReq.valid.expect(false)
+      dut.io.axiWriteResp.valid.poke(true)
+      dut.io.axiWriteResp.ready.expect(true)
       dut.clock.step()
       dut.io.axiWriteResp.valid.poke(false)
       dut.clock.step()
