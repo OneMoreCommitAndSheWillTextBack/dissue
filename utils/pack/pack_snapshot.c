@@ -20,13 +20,14 @@
 #error "pack only understands 32-register (non-RVE) NEMU snapshots"
 #endif
 
-_Static_assert(S_MODE == 0 && M_MODE == 1 && U_MODE == 2, "priv encoding changed");
+_Static_assert(S_MODE == 0 && M_MODE == 1 && U_MODE == 2,
+               "priv encoding changed");
 _Static_assert(sizeof(((riscv32_CPU_state *)0)->gpr) / sizeof(word_t) == 32,
                "pack expects a 32-register CPU state");
 
 static uint32_t read_le32(const uint8_t *data) {
-  return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) |
-         ((uint32_t)data[3] << 24);
+  return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+         ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
 }
 
 static uint64_t read_le64(const uint8_t *data) {
@@ -38,8 +39,8 @@ static bool label_is_safe(const char *label) {
     return false;
   }
   for (const char *p = label; *p != '\0'; p++) {
-    bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
-              *p == '.' || *p == '_' || *p == '-';
+    bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '.' || *p == '_' || *p == '-';
     if (!ok) {
       return false;
     }
@@ -47,7 +48,8 @@ static bool label_is_safe(const char *label) {
   return true;
 }
 
-bool npc_points_load(const char *tsv_path, npc_point_t **out_points, size_t *out_count) {
+bool npc_points_load(const char *tsv_path, npc_point_t **out_points,
+                     size_t *out_count) {
   FILE *fp = fopen(tsv_path, "r");
   if (fp == NULL) {
     npc_error("cannot open manifest %s: %s", tsv_path, strerror(errno));
@@ -74,12 +76,14 @@ bool npc_points_load(const char *tsv_path, npc_point_t **out_points, size_t *out
     char *fields[6] = {0};
     int field_count = 0;
     char *save = NULL;
-    for (char *token = strtok_r(cursor, " \t\r\n", &save); token != NULL && field_count < 6;
+    for (char *token = strtok_r(cursor, " \t\r\n", &save);
+         token != NULL && field_count < 6;
          token = strtok_r(NULL, " \t\r\n", &save)) {
       fields[field_count++] = token;
     }
     if (field_count != 6) {
-      npc_error("%s:%zu: expected 6 columns, got %d", tsv_path, lineno, field_count);
+      npc_error("%s:%zu: expected 6 columns, got %d", tsv_path, lineno,
+                field_count);
       ok = false;
       break;
     }
@@ -93,7 +97,8 @@ bool npc_points_load(const char *tsv_path, npc_point_t **out_points, size_t *out
     point.mtimecmp = strtoull(fields[5], NULL, 0);
 
     if (!label_is_safe(point.label)) {
-      npc_error("%s:%zu: label '%s' is not usable as a file name", tsv_path, lineno, point.label);
+      npc_error("%s:%zu: label '%s' is not usable as a file name", tsv_path,
+                lineno, point.label);
       ok = false;
       break;
     }
@@ -105,13 +110,14 @@ bool npc_points_load(const char *tsv_path, npc_point_t **out_points, size_t *out
     if (count > 0) {
       const npc_point_t *previous = &points[count - 1];
       if (point.index != previous->index + 1) {
-        npc_error("%s:%zu: index %u does not follow %u", tsv_path, lineno, point.index,
-                  previous->index);
+        npc_error("%s:%zu: index %u does not follow %u", tsv_path, lineno,
+                  point.index, previous->index);
         ok = false;
         break;
       }
       if (point.inst <= previous->inst) {
-        npc_error("%s:%zu: instruction count %llu is not greater than the previous %llu",
+        npc_error("%s:%zu: instruction count %llu is not greater than the "
+                  "previous %llu",
                   tsv_path, lineno, (unsigned long long)point.inst,
                   (unsigned long long)previous->inst);
         ok = false;
@@ -180,7 +186,8 @@ bool npc_snapshot_open(npc_snapshot_t *snapshot, const char *path) {
     goto fail;
   }
   if (snapshot->cpu_state_size != sizeof(riscv32_CPU_state)) {
-    npc_error("%s: cpu_state_size is %u but this build expects %zu; rebuild pack against the NEMU "
+    npc_error("%s: cpu_state_size is %u but this build expects %zu; rebuild "
+              "pack against the NEMU "
               "tree that produced the snapshot",
               path, snapshot->cpu_state_size, sizeof(riscv32_CPU_state));
     goto fail;
@@ -190,11 +197,11 @@ bool npc_snapshot_open(npc_snapshot_t *snapshot, const char *path) {
     goto fail;
   }
   off_t size = ftello(snapshot->fp);
-  uint64_t expected =
-      (uint64_t)NPC_SNAP_HEADER_SIZE + snapshot->cpu_state_size + snapshot->mem_size;
+  uint64_t expected = (uint64_t)NPC_SNAP_HEADER_SIZE +
+                      snapshot->cpu_state_size + snapshot->mem_size;
   if (size < 0 || (uint64_t)size != expected) {
-    npc_error("%s: size is %lld, expected %llu (header + cpu state + memory)", path,
-              (long long)size, (unsigned long long)expected);
+    npc_error("%s: size is %lld, expected %llu (header + cpu state + memory)",
+              path, (long long)size, (unsigned long long)expected);
     goto fail;
   }
 
@@ -212,7 +219,8 @@ void npc_snapshot_close(npc_snapshot_t *snapshot) {
   }
 }
 
-bool npc_snapshot_read_state(const npc_snapshot_t *snapshot, npc_arch_state_t *state) {
+bool npc_snapshot_read_state(const npc_snapshot_t *snapshot,
+                             npc_arch_state_t *state) {
   riscv32_CPU_state cpu;
   if (fseeko(snapshot->fp, (off_t)NPC_SNAP_HEADER_SIZE, SEEK_SET) != 0) {
     npc_error("%s: cannot seek to the CPU state", snapshot->path);
@@ -236,30 +244,34 @@ bool npc_snapshot_read_state(const npc_snapshot_t *snapshot, npc_arch_state_t *s
   return true;
 }
 
-bool npc_snapshot_read_mem(const npc_snapshot_t *snapshot, uint64_t offset, void *buf, size_t len) {
+bool npc_snapshot_read_mem(const npc_snapshot_t *snapshot, uint64_t offset,
+                           void *buf, size_t len) {
   if (offset + len > snapshot->mem_size) {
-    npc_error("%s: memory read [0x%llx, 0x%llx) is out of range", snapshot->path,
-              (unsigned long long)offset, (unsigned long long)(offset + len));
+    npc_error("%s: memory read [0x%llx, 0x%llx) is out of range",
+              snapshot->path, (unsigned long long)offset,
+              (unsigned long long)(offset + len));
     return false;
   }
   if (len == 0) {
     return true;
   }
-  off_t base = (off_t)(NPC_SNAP_HEADER_SIZE + snapshot->cpu_state_size + offset);
+  off_t base =
+      (off_t)(NPC_SNAP_HEADER_SIZE + snapshot->cpu_state_size + offset);
   if (fseeko(snapshot->fp, base, SEEK_SET) != 0) {
     npc_error("%s: cannot seek to memory offset 0x%llx", snapshot->path,
               (unsigned long long)offset);
     return false;
   }
   if (fread(buf, 1, len, snapshot->fp) != len) {
-    npc_error("%s: cannot read %zu bytes at memory offset 0x%llx", snapshot->path, len,
-              (unsigned long long)offset);
+    npc_error("%s: cannot read %zu bytes at memory offset 0x%llx",
+              snapshot->path, len, (unsigned long long)offset);
     return false;
   }
   return true;
 }
 
-bool npc_snapshot_range_is_zero(const npc_snapshot_t *snapshot, uint64_t offset, uint64_t len) {
+bool npc_snapshot_range_is_zero(const npc_snapshot_t *snapshot, uint64_t offset,
+                                uint64_t len) {
   uint8_t block[64 * 1024];
   while (len > 0) {
     size_t step = len < sizeof block ? (size_t)len : sizeof block;
@@ -279,13 +291,13 @@ bool npc_snapshot_range_is_zero(const npc_snapshot_t *snapshot, uint64_t offset,
 
 const char *npc_priv_name(uint32_t priv) {
   switch (priv) {
-    case S_MODE:
-      return "S";
-    case M_MODE:
-      return "M";
-    case U_MODE:
-      return "U";
-    default:
-      return "?";
+  case S_MODE:
+    return "S";
+  case M_MODE:
+    return "M";
+  case U_MODE:
+    return "U";
+  default:
+    return "?";
   }
 }
