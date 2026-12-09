@@ -274,6 +274,26 @@ object DTLBSpec {
       dut.io.recover.valid.poke(false)
       dut.io.idle.expect(true)
 
+      // If a younger walking request is killed, an older miss that arrived
+      // behind it must survive and become the next walking request.
+      request(dut, BigInt(0x9000), MmuAccessType.load, id = 14, robIdx = 3, expectHit = false)
+      consumeResponse(dut)
+      startWalk(dut)
+      request(dut, BigInt(0xa000), MmuAccessType.load, id = 15, robIdx = 1, expectHit = false)
+      consumeResponse(dut)
+      dut.io.recover.valid.poke(true)
+      dut.io.recover.robIdx.poke(2)
+      dut.io.walkFlush.expect(true)
+      dut.clock.step()
+      dut.io.recover.valid.poke(false)
+      dut.io.monitor.missOccupancy.expect(1)
+      dut.io.missReq.valid.expect(true)
+      dut.io.missReq.bits.robIdx.expect(1)
+      dut.io.missReq.bits.id.expect(15)
+      startWalk(dut)
+      refill(dut, BigInt(0xa000), pte(BigInt(0xa0000), r = true, w = true), 0, BigInt(0xa0000000L), fill = true)
+      dut.io.idle.expect(true)
+
       // Flush drops a queued miss without a completion.
       request(dut, BigInt(0x7000), MmuAccessType.load, id = 11, robIdx = 4, expectHit = false)
       consumeResponse(dut)

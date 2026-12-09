@@ -83,10 +83,11 @@ class LoadTxnQueue(cfg: BackendConfig = BackendConfig()) extends Module {
     active(entry) && !issued(entry) && io.abort.valid && io.abort.bits === tag(entry)
   })
 
-  private val killedNow = Wire(Vec(entryCount, Bool()))
+  private val recoveryAge = RobAge.fromHead(io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  private val killedNow   = Wire(Vec(entryCount, Bool()))
   for (entry <- 0 until entryCount) {
-    killedNow(entry) := active(entry) && (io.flush || (io.recover.valid &&
-      RobAge.isYounger(robIdx(entry), io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)))
+    val entryAge = RobAge.fromHead(robIdx(entry), io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    killedNow(entry) := active(entry) && (io.flush || (io.recover.valid && entryAge > recoveryAge))
   }
   private val selectedKilled = killed(responseIdx) || killedNow(responseIdx)
 

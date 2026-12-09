@@ -172,6 +172,27 @@ object LSUDeviceLoadSpec {
       dut.clock.step()
       dut.io.dmemResp.valid.poke(false)
       dut.io.loadTxnOccupancy.expect(0)
+
+      dut.io.storeAlloc(0).valid.poke(true)
+      dut.io.storeAlloc(0).robIdx.poke(2)
+      dut.io.storeAllocReady(0).expect(true)
+      val fastSqIdx = dut.io.storeAllocSqIdx(0).peek().litValue.toInt
+      dut.clock.step()
+      dut.io.storeAlloc(0).valid.poke(false)
+
+      issueMemory(dut, robIdx = 2, sqIdx = fastSqIdx, op = LsuOp.store.litValue, addr = 0x4000, data = 0x5a)
+      dut.clock.step()
+      dut.io.storeUpdate.valid.expect(true)
+      dut.io.storeUpdate.bits.sqIdx.expect(fastSqIdx)
+      dut.io.storeUpdate.bits.robIdx.expect(2)
+      dut.io.storeUpdate.bits.addr.expect(0x4000)
+      dut.io.storeUpdate.bits.data.expect(0x5a)
+      dut.io.storeUpdate.bits.mmio.expect(false)
+      dut.io.writeback.valid.expect(true)
+      dut.io.writeback.bits.robIdx.expect(2)
+      dut.clock.step()
+      dut.io.storeUpdate.valid.expect(false)
+      dut.io.writeback.valid.expect(false)
     }
 
     println("LSUDeviceLoadSpec: PASS")

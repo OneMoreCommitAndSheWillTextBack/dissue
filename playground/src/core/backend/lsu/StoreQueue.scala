@@ -81,6 +81,12 @@ class StoreQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
   private def live(entry: Int): Bool =
     state(entry) =/= StoreQueueState.free
 
+  private val storeAge = Wire(Vec(entryCount, UInt((cfg.robIdxWidth + 1).W)))
+  for (entry <- 0 until entryCount) {
+    storeAge(entry) := RobAge.fromHead(robIdx(entry), io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  }
+  private val recoveryAge = RobAge.fromHead(io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+
   private def committedOrIssued(entry: UInt): Bool =
     state(entry) === StoreQueueState.committed || state(entry) === StoreQueueState.issued || reserved(entry)
 
@@ -143,7 +149,7 @@ class StoreQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
     val loadAge                 = RobAge.fromHead(query.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
     val hasOlderUnresolvedStore = VecInit((0 until entryCount).map { entry =>
       live(entry) && state(entry) === StoreQueueState.allocated &&
-      RobAge.fromHead(robIdx(entry), io.robHead, cfg.robEntries, cfg.robIdxWidth) < loadAge
+      storeAge(entry) < loadAge
     }).asUInt.orR
     query.hasOlderStore := query.valid && hasOlderUnresolvedStore
   }
@@ -155,7 +161,7 @@ class StoreQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
     val loadAge                 = RobAge.fromHead(query.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
     val hasOlderUnresolvedStore = VecInit((0 until entryCount).map { entry =>
       live(entry) && state(entry) === StoreQueueState.allocated &&
-      RobAge.fromHead(robIdx(entry), io.robHead, cfg.robEntries, cfg.robIdxWidth) < loadAge
+      storeAge(entry) < loadAge
     }).asUInt.orR
     query.hasOlderStore := query.valid && hasOlderUnresolvedStore
   }
@@ -176,7 +182,7 @@ class StoreQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
     val entryMaskWord = (mask(entry) << addr(entry)(1, 0))(dataBytes - 1, 0)
     val entryDataWord = (data(entry) << (addr(entry)(1, 0) << 3))(cfg.dataWidth - 1, 0)
     val olderThanLoad = committedOrIssued(entry) ||
-      RobAge.fromHead(robIdx(entry), io.robHead, cfg.robEntries, cfg.robIdxWidth) < loadAge
+      storeAge(entry) < loadAge
     val usable        = positionLive && state(entry) =/= StoreQueueState.allocated && olderThanLoad &&
       entryWordAddr === queryWordAddr
 
@@ -194,7 +200,7 @@ class StoreQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
 
   private val unresolvedOlderStore = VecInit((0 until entryCount).map { entry =>
     val olderThanLoad = committedOrIssued(entry.U) ||
-      RobAge.fromHead(robIdx(entry), io.robHead, cfg.robEntries, cfg.robIdxWidth) < loadAge
+      storeAge(entry) < loadAge
     live(entry) && state(entry) === StoreQueueState.allocated && olderThanLoad
   }).asUInt.orR
   private val selectedMaskWord     = VecInit(selectedValid).asUInt
@@ -272,8 +278,7 @@ class StoreQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
   for (entry <- 0 until entryCount) {
     val speculative      = state(entry) === StoreQueueState.allocated ||
       (state(entry) === StoreQueueState.resolved && !reserved(entry))
-    val killedByRecovery = io.recover.valid &&
-      RobAge.isYounger(robIdx(entry), io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    val killedByRecovery = io.recover.valid && storeAge(entry) > recoveryAge
     killed(entry) := live(entry) && speculative && !commitHit(entry) && (io.flush || killedByRecovery)
   }
 

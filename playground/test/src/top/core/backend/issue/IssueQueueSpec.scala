@@ -47,7 +47,7 @@ object IssueQueueSpec {
         dut.io.robDoneOperandCount.poke(0)
       }
 
-      def enqueue(robIdx: Int, operandsReady: Boolean = true): Unit = {
+      def enqueue(robIdx: Int, operandsReady: Boolean = true, store: Boolean = false): Unit = {
         val enq = dut.io.enq(0)
         enq.bits.poke(0.U.asTypeOf(new IssuePacket(cfg)))
         enq.bits.legal.poke(true)
@@ -55,8 +55,9 @@ object IssueQueueSpec {
         enq.bits.src1.ready.poke(operandsReady)
         enq.bits.src2.ready.poke(true)
         enq.bits.fuType.poke(FuType.lsu)
-        enq.bits.fuOp.poke(LsuOp.load)
-        enq.bits.isLoad.poke(true)
+        enq.bits.fuOp.poke(if (store) LsuOp.store else LsuOp.load)
+        enq.bits.isLoad.poke(!store)
+        enq.bits.isStore.poke(store)
         enq.valid.poke(true)
         enq.ready.expect(true)
         dut.clock.step()
@@ -88,9 +89,40 @@ object IssueQueueSpec {
       dut.io.memIssue.ready.poke(false)
       dut.io.memIssue.valid.expect(false)
 
-      enqueue(robIdx = 5, operandsReady = false)
+      dut.io.memStatus.store.poke(true)
+      enqueue(robIdx = 5, operandsReady = false, store = true)
       enqueue(robIdx = 6)
       dut.io.memIssue.valid.expect(false)
+
+      dut.io.wakeup(0).valid.poke(true)
+      dut.io.wakeup(0).robIdx.poke(0)
+      dut.io.wakeup(0).data.poke(0x1000)
+      dut.clock.step()
+      dut.io.wakeup(0).valid.poke(false)
+      dut.io.memIssue.valid.expect(true)
+      dut.io.memIssue.bits.robIdx.expect(5)
+      dut.io.memIssue.ready.poke(true)
+      dut.clock.step()
+      dut.io.memIssue.valid.expect(true)
+      dut.io.memIssue.bits.robIdx.expect(6)
+      dut.clock.step()
+      dut.io.memIssue.ready.poke(false)
+      dut.io.memIssue.valid.expect(false)
+
+      enqueue(robIdx = 5, operandsReady = false)
+      enqueue(robIdx = 6, store = true)
+      dut.io.memIssue.valid.expect(true)
+      dut.io.memIssue.bits.robIdx.expect(6)
+      dut.io.memIssue.ready.poke(true)
+      dut.clock.step()
+      dut.io.memIssue.ready.poke(false)
+      dut.io.memIssue.valid.expect(false)
+
+      dut.io.wakeup(0).valid.poke(true)
+      dut.clock.step()
+      dut.io.wakeup(0).valid.poke(false)
+      dut.io.memIssue.valid.expect(true)
+      dut.io.memIssue.bits.robIdx.expect(5)
     }
 
     println("IssueQueueSpec: PASS")

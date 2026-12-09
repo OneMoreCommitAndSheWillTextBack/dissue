@@ -51,8 +51,7 @@ class DecodePacket(cfg: BackendConfig = BackendConfig()) extends Bundle {
 
 class IssueControl(cfg: BackendConfig = BackendConfig()) extends Bundle {
   val request = Input(Vec(cfg.issueQueueEntries, Bool()))
-  val robIdx  = Input(Vec(cfg.issueQueueEntries, UInt(cfg.robIdxWidth.W)))
-  val robHead = Input(UInt(cfg.robIdxWidth.W))
+  val age     = Input(Vec(cfg.issueQueueEntries, UInt((cfg.robIdxWidth + 1).W)))
   val grantOH = Output(Vec(cfg.issueQueueEntries, Bool()))
 }
 

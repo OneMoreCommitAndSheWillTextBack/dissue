@@ -150,9 +150,9 @@ class TranslationReplayQueue(cfg: BackendConfig = BackendConfig()) extends Modul
 
   // ------------------------------------------------------------ flush/recover
 
-  private val younger = VecInit((0 until entryCount).map { entry =>
-    valid(entry) &&
-    RobAge.isYounger(req(entry).packet.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  private val recoveryAge = RobAge.fromHead(io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  private val younger     = VecInit((0 until entryCount).map { entry =>
+    valid(entry) && age(entry) > recoveryAge
   })
 
   when(io.flush) {

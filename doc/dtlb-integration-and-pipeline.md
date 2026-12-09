@@ -1050,8 +1050,9 @@ S0 -> TranslationQueue -> S2 DTLB（每周期一个 lookup）
 - miss queue 为 FIFO（4 项），每项预留一个不同的 victim，单 walker 串行处理；
 - fill 时清除所有重叠项（4KB/4MB 互相覆盖），避免 `lookupMultiple`；
 - replay 项状态为 reserved / pending / translated；`resolve`（命中）、`park`（miss）、`complete`（walk 完成）分别驱动；
-- S3 选择“最老的可分发项”：load 必须在没有 older unresolved store 且 LTQ/S4 有空间时分发；store 可直接分发；AMO/LR/SC 在 ROB head 且原子资源可用时分发；device load 在 head+drained 时分发；
-- `recover` 用 robIdx 同时截断 TQ、replay queue、DTLB miss queue 和 walking request；`flush` 清空全部在途状态，保留 TLB entry；
+- S3 选择“最老的可分发项”：load 必须在没有 older unresolved store 且 LTQ/S4 有空间时分发；store 可直接分发，并在 S3/replay 空闲时于 DTLB 响应拍直接完成 SQ update 和 ROB writeback；AMO/LR/SC 在 ROB head 且原子资源可用时分发；device load 在 head+drained 时分发；
+- memory issue 允许 store 越过 older load，但 load 不得越过仍在 IQ 的 older store，避免年轻 load 占满 replay 后与等待槽位的 older store 形成循环等待；
+- `recover` 用 robIdx 逐项清除 TQ、replay queue、DTLB miss queue 的年轻项和 walking request；TQ/miss queue 仅清 valid、跳过空洞，不搬运保留项；`flush` 清空全部在途状态，保留 TLB entry；
 - `sfence` 清 entry、miss queue 和 walker；
 - `serializedStore` 的 drain 条件与 `serializedPending` 分离，避免 MMIO store 阻塞自己；
 - PTW 的 owner 跟随 walker 的请求，而不是 S3 的当前项；walk abort 时不再发射新的 PTW。

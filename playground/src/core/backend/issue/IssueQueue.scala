@@ -40,18 +40,18 @@ class IssueQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
   private val lsuUnavailableEntry = Wire(Vec(cfg.issueQueueEntries, Bool()))
   private val fuUnavailableEntry  = Wire(Vec(cfg.issueQueueEntries, Bool()))
 
-  // Program-order issue keeps the translation queue ordered. Store-to-load ordering is checked later by the LSU's
-  // replay and S3 gates, so an older unresolved store outside this queue does not block a younger load's translation.
-  // Age is measured from `robHead`, matching `IssueSelect`.
-  private val memEntry = Wire(Vec(cfg.issueQueueEntries, Bool()))
-  private val memAge   = Wire(Vec(cfg.issueQueueEntries, UInt((cfg.robIdxWidth + 1).W)))
+  private val entryAge    = Wire(Vec(cfg.issueQueueEntries, UInt((cfg.robIdxWidth + 1).W)))
+  private val amoAge      = Wire(Vec(cfg.robEntries, UInt((cfg.robIdxWidth + 1).W)))
+  private val recoveryAge = RobAge.fromHead(io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
   for (i <- 0 until cfg.issueQueueEntries) {
-    memEntry(i) := valid(i) && entries(i).needsExecution && entries(i).fuType === FuType.lsu
-    memAge(i)   := RobAge.fromHead(entries(i).robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    entryAge(i) := RobAge.fromHead(entries(i).robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  }
+  for (i <- 0 until cfg.robEntries) {
+    amoAge(i) := RobAge.fromHead(i.U(cfg.robIdxWidth.W), io.robHead, cfg.robEntries, cfg.robIdxWidth)
   }
 
-  intSelect.foreach(_.io.robHead := io.robHead)
-  memSelect.io.robHead := io.robHead
+  intSelect.foreach(_.io.age := entryAge)
+  memSelect.io.age := entryAge
 
   private def fuAvailable(status: IssuePortStatus, fuType: UInt): Bool =
     MuxLookup(fuType, false.B)(
@@ -70,32 +70,29 @@ class IssueQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
   for (i <- 0 until cfg.issueQueueEntries) {
     val ready                 = entries(i).src1.ready && entries(i).src2.ready
     val hasOlderUnresolvedAmo = VecInit((0 until cfg.robEntries).map { amoRobIdx =>
-      io.unresolvedAmo(amoRobIdx) && RobAge.isYounger(
-        entries(i).robIdx,
-        amoRobIdx.U(cfg.robIdxWidth.W),
-        io.robHead,
-        cfg.robEntries,
-        cfg.robIdxWidth
-      )
+      io.unresolvedAmo(amoRobIdx) && entryAge(i) > amoAge(amoRobIdx)
     }).asUInt.orR
     val memPipe               = entries(i).fuType === FuType.lsu
+    val hasOlderStore         = VecInit((0 until cfg.issueQueueEntries).map { j =>
+      valid(j) && entries(j).needsExecution && entries(j).fuType === FuType.lsu && entries(j).isStore &&
+      entryAge(j) < entryAge(i)
+    }).asUInt.orR
+    // A load may not fill every replay slot while an older store is still outside the LSU: the load would wait for
+    // that store while the store waited for a replay slot. Stores may still bypass older loads.
+    val loadOrderBlocked      = memPipe && entries(i).isLoad && hasOlderStore
     val memOperationAvailable = Mux(
       entries(i).isAmo,
       io.memStatus.atomic,
       Mux(entries(i).isStore, io.memStatus.store, io.memStatus.load)
     )
-    val hasOlderMem           = VecInit(
-      (0 until cfg.issueQueueEntries).map(j => memEntry(j) && memAge(j) < memAge(i))
-    ).asUInt.orR
-    val oldestMemEntry        = memEntry(i) && !hasOlderMem
     val amoOrderBlocked       = memPipe && hasOlderUnresolvedAmo
     val amoBlocked            = entries(i).isAmo && entries(i).robIdx =/= io.robHead
     val csrBlocked            = entries(i).isCsr && io.csrQuery(i).hasOlderSameAddrWriter
     val request               = valid(i) && entries(
       i
-    ).needsExecution && ready && !amoOrderBlocked && !amoBlocked && !csrBlocked &&
+    ).needsExecution && ready && !loadOrderBlocked && !amoOrderBlocked && !amoBlocked && !csrBlocked &&
       !io.flush && !io.recover.valid && !io.hold
-    val orderingClear         = !amoOrderBlocked && !amoBlocked && !csrBlocked
+    val orderingClear         = !loadOrderBlocked && !amoOrderBlocked && !amoBlocked && !csrBlocked
     val anyIntFuAvailable     = VecInit(io.intStatus.map(status => fuAvailable(status, entries(i).fuType))).asUInt.orR
 
     readyEntry(i)          := valid(i) && entries(i).needsExecution && ready
@@ -105,9 +102,9 @@ class IssueQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
       (!fuAvailable(io.memStatus, entries(i).fuType) || !memOperationAvailable)
     fuUnavailableEntry(i)  := readyEntry(i) && orderingClear && !memPipe && !anyIntFuAvailable
 
-    io.csrQuery(i).valid    := valid(i) && entries(i).needsExecution && entries(i).isCsr
-    io.csrQuery(i).robIdx   := entries(i).robIdx
-    io.csrQuery(i).addr     := entries(i).csrAddr
+    io.csrQuery(i).valid  := valid(i) && entries(i).needsExecution && entries(i).isCsr
+    io.csrQuery(i).robIdx := entries(i).robIdx
+    io.csrQuery(i).addr   := entries(i).csrAddr
 
     for (port <- 0 until cfg.intIssueWidth) {
       val usedByEarlierPort =
@@ -117,12 +114,10 @@ class IssueQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
         !memPipe &&
         !usedByEarlierPort &&
         fuAvailable(io.intStatus(port), entries(i).fuType)
-      intSelect(port).io.robIdx(i)  := entries(i).robIdx
     }
 
     memSelect.io.request(i) := request && memPipe && fuAvailable(io.memStatus, entries(i).fuType) &&
-      memOperationAvailable && oldestMemEntry
-    memSelect.io.robIdx(i)  := entries(i).robIdx
+      memOperationAvailable
   }
 
   for (port <- 0 until cfg.intIssueWidth) {
@@ -275,7 +270,7 @@ class IssueQueue(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = 
     when(io.flush) {
       valid(i) := false.B
     }.elsewhen(io.recover.valid) {
-      when(RobAge.isYounger(entries(i).robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)) {
+      when(entryAge(i) > recoveryAge) {
         valid(i) := false.B
       }
     }.otherwise {

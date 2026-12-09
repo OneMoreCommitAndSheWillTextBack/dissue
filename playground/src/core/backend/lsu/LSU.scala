@@ -93,6 +93,8 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val mIdle :: mAmoReadReq :: mAmoReadResp :: mAmoWriteReq :: mAmoWriteResp :: Nil = Enum(5)
   private val mState                                                                       = RegInit(mIdle)
 
+  private val recoveryAge = RobAge.fromHead(io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+
   // S3 dispatch register: filled from a translated replay entry.
   private val tReq   = Reg(new IssuePacket(cfg))
   private val tVaddr = Reg(UInt(cfg.addrWidth.W))
@@ -360,11 +362,11 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   private val replayView = replay.io.view
 
   private val translateKilled = io.recover.valid && tValid &&
-    RobAge.isYounger(tReq.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    RobAge.fromHead(tReq.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth) > recoveryAge
 
   // Resource checks shared by eligibility and completion.
   private val s4RecoverKill = io.recover.valid && s4Valid &&
-    RobAge.isYounger(s4Bits.packet.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    RobAge.fromHead(s4Bits.packet.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth) > recoveryAge
   private val s4DeqFire     = Wire(Bool())
   private val s4EnqReady    = !s4Valid || s4DeqFire || s4RecoverKill
 
@@ -394,7 +396,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     val exception       = view.resp.exception.valid
     val olderStore      = storeQueue.io.replayQuery(entry).hasOlderStore
     val killedByRecover = io.recover.valid &&
-      RobAge.isYounger(packet.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+      RobAge.fromHead(packet.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth) > recoveryAge
 
     replay.io.eligible(entry) := view.translated && !killedByRecover && !io.flush &&
       dispatchable(packet, view.resp.paddr, exception, olderStore)
@@ -476,7 +478,7 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   // Hit fast path: if S3 is free and no older replay entry is ready, consume
   // the hit response directly instead of paying the replay-queue round trip.
   private val lookupKilled       = io.recover.valid &&
-    RobAge.isYounger(lupReq.packet.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    RobAge.fromHead(lupReq.packet.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth) > recoveryAge
   private val lookupDispatchable = dispatchable(
     lupReq.packet,
     mmu.io.resp.bits.paddr,
@@ -485,15 +487,21 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
   )
   hitFastPath := mmu.io.resp.fire && !mmu.io.resp.bits.deferred && !lookupKilled &&
     s3Free && !replay.io.deq.valid && lookupDispatchable
+  private val replayQuiet       = !VecInit(replayView.map(view => view.translated || view.pending)).asUInt.orR
+  private val storeFastComplete = mmu.io.resp.fire && !mmu.io.resp.bits.deferred && isStoreOp(lupReq.packet) &&
+    !mmu.io.resp.bits.exception.valid && !lookupKilled && !tValid && replayQuiet && !frontendWriteback.valid &&
+    !(atomicBusy && io.dmemResp.valid && DataMemTxn.isAtomic(io.dmemResp.bits.txnId))
 
   when(io.flush || translateKilled) {
     tValid := false.B
   }.otherwise {
     when(hitFastPath) {
-      tValid := true.B
-      tReq   := lupReq.packet
-      tVaddr := lupReq.vaddr
-      tResp  := mmu.io.resp.bits
+      tValid := !storeFastComplete
+      when(!storeFastComplete) {
+        tReq   := lupReq.packet
+        tVaddr := lupReq.vaddr
+        tResp  := mmu.io.resp.bits
+      }
     }.elsewhen(replayDeqFire) {
       tValid := true.B
       tReq   := replay.io.deq.bits.req.packet
@@ -562,10 +570,28 @@ class LSU(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false) 
     }
   }
 
+  when(storeFastComplete) {
+    pipeWriteback.valid          := true.B
+    pipeWriteback.bits.robIdx    := lupReq.packet.robIdx
+    pipeWriteback.bits.storeAddr := mmu.io.resp.bits.paddr
+    pipeWriteback.bits.storeData := lupReq.packet.src2.data
+    pipeWriteback.bits.storeMask := maskFor(lupReq.packet.memSize)
+
+    storeUpdate.valid       := true.B
+    storeUpdate.bits.sqIdx  := lupReq.packet.sqIdx
+    storeUpdate.bits.robIdx := lupReq.packet.robIdx
+    storeUpdate.bits.vaddr  := lupReq.vaddr
+    storeUpdate.bits.addr   := mmu.io.resp.bits.paddr
+    storeUpdate.bits.data   := lupReq.packet.src2.data
+    storeUpdate.bits.mask   := maskFor(lupReq.packet.memSize)
+    storeUpdate.bits.size   := lupReq.packet.memSize
+    storeUpdate.bits.mmio   := MemAddress.isDevice(mmu.io.resp.bits.paddr, cfg.addrWidth)
+  }
+
   // --------------------------------------------------------------- S4
 
   private val memKilled = io.recover.valid && mState =/= mIdle &&
-    RobAge.isYounger(mReq.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    RobAge.fromHead(mReq.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth) > recoveryAge
 
   private val selectedLoad  = Mux(s4Valid, s4Bits, s4Enq.bits)
   private val normalLoadReq = Wire(new OwnedDataMemReq(cfg.addrWidth, cfg.dataWidth, cfg.robIdxWidth))

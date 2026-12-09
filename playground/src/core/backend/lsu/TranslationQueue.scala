@@ -1,7 +1,7 @@
 package top.core.backend.lsu
 
 import chisel3._
-import chisel3.util.{Decoupled, MuxLookup, OHToUInt, PriorityEncoderOH}
+import chisel3.util.{Decoupled, OHToUInt, PopCount, PriorityEncoderOH}
 import top.config.BackendConfig
 import top.core.backend.bundle.IssuePacket
 import top.core.backend.csr.PrivMode
@@ -32,11 +32,11 @@ class TranslationQueueIO(cfg: BackendConfig = BackendConfig()) extends Bundle {
   val empty     = Output(Bool())
 }
 
-/** Program-order LSU translation queue.
+/** Arrival-ordered LSU translation queue with per-entry recovery.
   *
-  * The queue is the S1 pipeline stage. S0 enqueues in program order (enforced by the issue-queue memory-order gate); S2
-  * captures `head`; the queue pops on that capture, and S3 owns the captured request. `head` always points at the
-  * oldest entry that has not yet been captured by S2, so a lookup blocked by the MMU cannot lose an entry.
+  * The queue is the S1 pipeline stage. S0 enqueues in issue order; S2 captures the oldest live entry and pops it.
+  * Recovery clears younger valid bits without moving wide payloads, and the head selector skips any holes. The first
+  * enqueue into an empty queue realigns head with tail so subsequent arrivals retain FIFO order.
   */
 class TranslationQueue(cfg: BackendConfig = BackendConfig()) extends Module {
   private val entryCount = cfg.translationQueueEntries
@@ -61,25 +61,30 @@ class TranslationQueue(cfg: BackendConfig = BackendConfig()) extends Module {
 
   private val empty       = count === 0.U
   private val full        = count === entryCount.U
-  private val popFire     = io.pop && !empty && !io.flush
   private val recoverFire = io.recover.valid && !io.flush
-  private val enqFire     = io.enq.fire && !recoverFire
 
-  // Recover keeps the program-order prefix at or older than the boundary.
-  // Entries younger than the boundary form a suffix, so no compaction is needed.
-  private val younger = Wire(Vec(entryCount, Bool()))
+  private val recoveryAge = RobAge.fromHead(io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  private val kill        = Wire(Vec(entryCount, Bool()))
   for (k <- 0 until entryCount) {
-    val idx = logicalIdx(k.U(countWidth.W))
-    younger(k) := k.U < count && valid(idx) &&
-      RobAge.isYounger(entries(idx).packet.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    val entryAge = RobAge.fromHead(entries(k).packet.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    kill(k) := valid(k) && entryAge > recoveryAge
   }
-  private val anyYounger = younger.asUInt.orR
-  private val firstYounger = OHToUInt(PriorityEncoderOH(younger.asUInt))
-  private val recoverKeep  = Mux(anyYounger, firstYounger, count)
+  private val keep = VecInit((0 until entryCount).map(k => valid(k) && !kill(k)))
+  private val recoverCount = PopCount(keep)
 
-  private val postRecoverCount = Mux(recoverFire, recoverKeep, count)
-  private val popAfterRecover  = popFire && postRecoverCount =/= 0.U
-  private val enqAfterRecover  = enqFire
+  private val headOH    = PriorityEncoderOH(VecInit((0 until entryCount).map { offset =>
+    valid(logicalIdx(offset.U(countWidth.W)))
+  }).asUInt)
+  private val headValid = headOH.orR
+  private val headIdx   = logicalIdx(OHToUInt(headOH))
+  private val popFire   = io.pop && headValid && !io.flush && !recoverFire
+  private val enqFire   = io.enq.fire && !recoverFire
+
+  private val lastKeepOH     = PriorityEncoderOH(VecInit((0 until entryCount).reverse.map { offset =>
+    keep(logicalIdx(offset.U(countWidth.W)))
+  }).asUInt)
+  private val lastKeepOffset = (entryCount - 1).U(idxWidth.W) - OHToUInt(lastKeepOH)
+  private val recoverTail    = Mux(keep.asUInt.orR, idxPlus(head, lastKeepOffset + 1.U), tail)
 
   // Do not make enqueue readiness depend on the S3 pop: that creates a
   // combinational path from s3CanComplete through tq.enq.ready back into
@@ -90,28 +95,17 @@ class TranslationQueue(cfg: BackendConfig = BackendConfig()) extends Module {
   io.empty     := empty
   io.occupancy := count
 
-  // `tail` is the enqueue write index, so with one live entry it already
-  // points at the slot after `head`. A simultaneous pop+enqueue therefore
-  // writes the new entry at head+1 and the head must advance with it; holding
-  // the head would make the queue read the entry that was just invalidated
-  // (duplicate translation) and orphan the new entry.
-  private val popAdvancesHead = popFire
-
   private val nextHead  = Mux(
-    recoverFire,
-    Mux(popAfterRecover, idxPlus(head, 1.U), head),
-    Mux(popAdvancesHead, idxPlus(head, 1.U), head)
+    popFire,
+    idxPlus(headIdx, 1.U),
+    Mux(enqFire && empty, tail, head)
   )
   private val nextTail  = Mux(
     recoverFire,
-    idxPlus(head, recoverKeep),
+    recoverTail,
     Mux(enqFire, idxPlus(tail, 1.U), tail)
   )
-  private val nextCount = Mux(
-    recoverFire,
-    postRecoverCount - popAfterRecover,
-    count - popFire + enqAfterRecover
-  )
+  private val nextCount = Mux(recoverFire, recoverCount, count - popFire + enqFire)
 
   when(io.flush) {
     head  := 0.U
@@ -123,17 +117,13 @@ class TranslationQueue(cfg: BackendConfig = BackendConfig()) extends Module {
   }.otherwise {
     when(recoverFire) {
       for (k <- 0 until entryCount) {
-        val idx = logicalIdx(k.U(countWidth.W))
-        when(k.U >= recoverKeep) {
-          valid(idx) := false.B
+        when(kill(k)) {
+          valid(k) := false.B
         }
-      }
-      when(popAfterRecover) {
-        valid(head) := false.B
       }
     }.otherwise {
       when(popFire) {
-        valid(head) := false.B
+        valid(headIdx) := false.B
       }
       when(enqFire) {
         entries(tail) := io.enq.bits
@@ -151,6 +141,6 @@ class TranslationQueue(cfg: BackendConfig = BackendConfig()) extends Module {
   // entry that `pop` removes, and a pop-dependent head would close a
   // combinational loop through mmu.req.valid/fire. A request blocked by the MMU
   // leaves the head in place and is retried next cycle.
-  io.head      := entries(head)
-  io.headValid := !empty
+  io.head      := entries(headIdx)
+  io.headValid := headValid
 }

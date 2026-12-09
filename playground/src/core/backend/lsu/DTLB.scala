@@ -101,6 +101,7 @@ class DTLB(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false)
   // ---- miss queue -----------------------------------------------------------
 
   private val missEntries   = Reg(Vec(missCount, new DtlbMissEntry(cfg)))
+  private val missValid     = RegInit(VecInit(Seq.fill(missCount)(false.B)))
   private val missHead      = RegInit(0.U(missIdxWidth.W))
   private val missTail      = RegInit(0.U(missIdxWidth.W))
   private val missOccupancy = RegInit(0.U(missCountWidth.W))
@@ -113,8 +114,15 @@ class DTLB(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false)
 
   private def logicalIdx(offset: UInt): UInt = idxPlus(missHead, offset)
 
-  private val headValid  = missOccupancy =/= 0.U
-  private val headEntry  = missEntries(missHead)
+  private val headOH     = PriorityEncoderOH(VecInit((0 until missCount).map { offset =>
+    missValid(logicalIdx(offset.U(missCountWidth.W)))
+  }).asUInt)
+  private val headValid  = headOH.orR
+  private val headIdx    = Mux1H(
+    headOH,
+    VecInit((0 until missCount).map(offset => logicalIdx(offset.U(missCountWidth.W))))
+  )
+  private val headEntry  = missEntries(headIdx)
   private val lookupMiss = !array.io.lookupHit || array.io.lookupMultiple
 
   // Each queued miss owns a distinct victim, so multiple walks can complete in
@@ -175,19 +183,22 @@ class DTLB(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false)
 
   // ------------------------------------------------------------ recover/control
 
-  // The queue is program ordered, so a recover boundary always removes a
-  // suffix; no compaction is needed.
-  private val younger = Wire(Vec(missCount, Bool()))
-  for (position <- 0 until missCount) {
-    val entry = missEntries(logicalIdx(position.U(missCountWidth.W)))
-    younger(position) := position.U < missOccupancy &&
-      RobAge.isYounger(entry.req.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  private val recoveryAge = RobAge.fromHead(io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  private val walkKilled  = walkPending &&
+    RobAge.fromHead(walkEntry.req.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth) > recoveryAge
+  private val drop        = Wire(Vec(missCount, Bool()))
+  for (entry <- 0 until missCount) {
+    val entryAge = RobAge.fromHead(missEntries(entry).req.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+    drop(entry) := missValid(entry) &&
+      (entryAge > recoveryAge || (walkKilled && headIdx === entry.U))
   }
-  private val anyYounger = younger.asUInt.orR
-  private val firstYounger = OHToUInt(PriorityEncoderOH(younger.asUInt))
-  private val recoverKeep  = Mux(anyYounger, firstYounger, missOccupancy)
-  private val walkKilled   = walkPending &&
-    RobAge.isYounger(walkEntry.req.robIdx, io.recover.robIdx, io.robHead, cfg.robEntries, cfg.robIdxWidth)
+  private val keep = VecInit((0 until missCount).map(entry => missValid(entry) && !drop(entry)))
+  private val recoverCount   = PopCount(keep)
+  private val lastKeepOH     = PriorityEncoderOH(VecInit((0 until missCount).reverse.map { offset =>
+    keep(logicalIdx(offset.U(missCountWidth.W)))
+  }).asUInt)
+  private val lastKeepOffset = (missCount - 1).U(missIdxWidth.W) - OHToUInt(lastKeepOH)
+  private val recoverTail    = Mux(keep.asUInt.orR, idxPlus(missHead, lastKeepOffset + 1.U), missTail)
 
   when(io.flush || io.sfence.valid) {
     missHead      := 0.U
@@ -195,13 +206,17 @@ class DTLB(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false)
     missOccupancy := 0.U
     walkPending   := false.B
     respValid     := false.B
+    for (entry <- 0 until missCount) {
+      missValid(entry) := false.B
+    }
     for (entry <- 0 until cfg.dtlbEntries) {
       reservedVictims(entry) := false.B
     }
   }.elsewhen(io.recover.valid) {
-    for (position <- 0 until missCount) {
-      when(position.U >= recoverKeep) {
-        reservedVictims(missEntries(logicalIdx(position.U(missCountWidth.W))).victim) := false.B
+    for (entry <- 0 until missCount) {
+      when(drop(entry)) {
+        missValid(entry)                           := false.B
+        reservedVictims(missEntries(entry).victim) := false.B
       }
     }
     when(walkKilled) {
@@ -213,8 +228,8 @@ class DTLB(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false)
     when(respFire) {
       respValid := false.B
     }
-    missTail := idxPlus(missHead, recoverKeep)
-    missOccupancy := recoverKeep
+    missTail := recoverTail
+    missOccupancy := recoverCount
   }.otherwise {
     val enqueueMiss = io.req.fire && lookupMiss
     val popMiss     = io.refill.fire
@@ -235,9 +250,13 @@ class DTLB(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false)
       respValid := false.B
     }
 
+    when(popMiss) {
+      missValid(headIdx) := false.B
+    }
     when(enqueueMiss) {
       missEntries(missTail).req    := io.req.bits
       missEntries(missTail).victim := chosenVictim
+      missValid(missTail)          := true.B
     }
     for (entry <- 0 until cfg.dtlbEntries) {
       when(enqueueMiss && chosenVictim === entry.U) {
@@ -257,7 +276,11 @@ class DTLB(cfg: BackendConfig = BackendConfig(), enableMonitor: Boolean = false)
       walkPending := false.B
     }
 
-    missHead      := Mux(popMiss, idxPlus(missHead, 1.U), missHead)
+    missHead      := Mux(
+      popMiss,
+      idxPlus(headIdx, 1.U),
+      Mux(enqueueMiss && missOccupancy === 0.U, missTail, missHead)
+    )
     missTail      := Mux(enqueueMiss, idxPlus(missTail, 1.U), missTail)
     missOccupancy := missOccupancy + enqueueMiss.asUInt - popMiss.asUInt
   }
