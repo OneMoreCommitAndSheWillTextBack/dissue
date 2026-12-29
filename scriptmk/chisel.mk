@@ -21,7 +21,6 @@ $(CHISEL_INPUT_SIG): FORCE
 	$(call replace_if_changed,$@,$$tmp)
 
 $(CHISEL_DONE_STAMP): $(CHISEL_INPUT_SIG)
-	$(call git_commit, "generate verilog")
 	@mkdir -p "$(RTL_OUTPUT_DIR)" "$(dir $@)"
 	$(MILL) -i $(PRJ).runMain Elaborate --ysyx-target $(TARGET) --mode $(CHISEL_MODE) --target-dir $(RTL_OUTPUT_DIR) $(ELABORATE_ARGS)
 	@test -f "$(RTL_FILELIST)"
@@ -74,7 +73,6 @@ $(CHISEL_SYN_INPUT_SIG): FORCE
 	$(call replace_if_changed,$@,$$tmp)
 
 $(CHISEL_SYN_DONE_STAMP): $(CHISEL_SYN_INPUT_SIG)
-	$(call git_commit, "generate verilog (synth)")
 	@mkdir -p "$(SYNTH_OUTPUT_DIR)" "$(dir $@)"
 	$(MILL) -i $(PRJ).runMain Elaborate --ysyx-target $(TARGET) --mode synth --target-dir $(SYNTH_OUTPUT_DIR) $(ELABORATE_ARGS)
 	@test -f "$(SYNTH_RTL_FILELIST)"

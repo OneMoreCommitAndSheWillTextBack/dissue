@@ -70,7 +70,12 @@ DEFAULT_SIM := $(abspath $(NPC_HOME)/build/verilator-exec)
 SIM ?= $(DEFAULT_SIM)
 SIM_BASE_ARGS ?= --batch
 DIFF ?= nemu
-SIM_BASE_ARGS += --difftest-ref $(DIFF)
+ifeq ($(filter none off 0,$(DIFF)),)
+  ifneq ($(strip $(DIFF)),)
+    SIM_DIFF_ARGS := --difftest-ref $(DIFF)
+  endif
+endif
+SIM_BASE_ARGS += $(SIM_DIFF_ARGS)
 NO_DIFF_TESTS ?=
 NO_DIFF_SIM_BASE_ARGS = $(filter-out --difftest-ref --diff $(DIFF),$(SIM_BASE_ARGS))
 TEST_SIM_BASE_ARGS = $(if $(filter $(TEST),$(NO_DIFF_TESTS)),$(NO_DIFF_SIM_BASE_ARGS),$(SIM_BASE_ARGS))

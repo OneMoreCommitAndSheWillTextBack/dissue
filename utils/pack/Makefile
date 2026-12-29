@@ -3,7 +3,9 @@
 # Point NEMU at the tree that produced the snapshots; pack includes its headers
 # so the CPU state layout can never drift.
 
-NEMU ?= ../../../nemu
+DISSUE_HOME ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
+NEMU_HOME   ?= $(abspath $(DISSUE_HOME)/../nemu)
+NEMU        ?= $(NEMU_HOME)
 
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall -Wextra

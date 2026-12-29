@@ -21,13 +21,10 @@
 SHELL := /bin/bash
 
 SYN_MK_DIR   := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
-
-ifeq ($(wildcard $(DISSUE_HOME)),)
-  $(error $$DISSUE_HOME must be set to the dissue repo root)
-endif
+DISSUE_HOME  ?= $(abspath $(SYN_MK_DIR)/..)
 
 # ---- toolchain: borrow the one bundled with the yosys-sta reference project --
-YOSYS_STA_HOME ?= $(DISSUE_HOME)/../yosys-sta
+YOSYS_STA_HOME ?= $(abspath $(DISSUE_HOME)/../yosys-sta)
 SCRIPT_DIR     := $(YOSYS_STA_HOME)/scripts
 
 YOSYS ?= $(YOSYS_STA_HOME)/dependency/oss-cad-suite-yosys-0.59-117/bin/yosys

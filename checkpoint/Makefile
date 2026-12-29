@@ -10,14 +10,15 @@ PYTHON    ?= python3
 ARTIFACTS ?= /dev/shm/dissue-checkpoint
 PLANS     ?= plans
 
-NEMU_HOME ?= ../../nemu
-NEMU      ?= $(NEMU_HOME)/build/riscv32-nemu-interpreter
-NEMU_REF  ?= $(NEMU_HOME)/tools/spike-diff/build/riscv32-spike-so
-CKPT_GEN  ?= $(NEMU_HOME)/pyscript/ckpt_gen.py
+DISSUE_HOME ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+NEMU_HOME   ?= $(abspath $(DISSUE_HOME)/../nemu)
+NEMU        ?= $(NEMU_HOME)/build/riscv32-nemu-interpreter
+NEMU_REF    ?= $(NEMU_HOME)/tools/spike-diff/build/riscv32-spike-so
+CKPT_GEN    ?= $(NEMU_HOME)/pyscript/ckpt_gen.py
 
-PACK      ?= ../utils/pack/pack
-RESTORER  ?= ../utils/pack/restorer/restorer.bin
-SIM       ?= ../build/verilator-exec
+PACK        ?= $(DISSUE_HOME)/utils/pack/pack
+RESTORER    ?= $(DISSUE_HOME)/utils/pack/restorer/restorer.bin
+SIM         ?= $(DISSUE_HOME)/build/verilator-exec
 
 checkpoint:
 	$(PYTHON) runner/suite.py \
